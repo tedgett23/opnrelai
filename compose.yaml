@@ -40,11 +40,6 @@ services:
       - "${PORT:-8080}:8080"
     volumes:
       - data:/data
-    healthcheck:
-      test: ["CMD", "/opnrelai", "healthcheck"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
     # Lets streaming responses finish when the container stops.
     stop_grace_period: 35s
 

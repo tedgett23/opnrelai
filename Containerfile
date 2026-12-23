@@ -22,4 +22,7 @@ COPY --from=build --chown=nonroot:nonroot /data /data
 ENV OPNRELAI_DATA_DIR=/data
 VOLUME /data
 EXPOSE 8080
+# Here and not in compose.yaml, because podman-compose runs checks through a shell, which this image
+# does not have. Podman only keeps this line when building with --format docker.
+HEALTHCHECK --interval=10s --timeout=5s --retries=5 CMD ["/opnrelai", "healthcheck"]
 ENTRYPOINT ["/opnrelai"]

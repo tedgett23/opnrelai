@@ -125,6 +125,27 @@ These are the program's own variables. With compose, put `PORT`, `DB_PASSWORD`, 
 
 Run any number of nodes against the same Postgres with the **same `OPNRELAI_MASTER_KEY`**, behind any load balancer that checks `/healthz`. Changes reach every node through Postgres notifications. If Postgres goes down, running nodes keep relaying with the configuration they have; signing in and making changes wait until it returns. Starting a node needs Postgres.
 
+## Backups and upgrades
+
+A backup is the database and the master key. Without the key, provider keys and other saved secrets cannot be read. Unless you set `MASTER_KEY` yourself, it is in the data volume:
+
+```sh
+podman compose exec -T postgres pg_dump -U opnrelai --clean --if-exists opnrelai > backup.sql
+podman cp CONTAINER:/data/master.key master.key      # CONTAINER is the opnrelai container's name in `podman ps`
+```
+
+To restore on a new install, put the key in `.env` as `MASTER_KEY=...`, then:
+
+```sh
+podman compose up -d postgres
+podman compose exec -T postgres psql -q -v ON_ERROR_STOP=1 -U opnrelai opnrelai < backup.sql
+podman compose up -d
+```
+
+With `compose.host.yaml`, give both `-f` files to each compose command, and add `-h 127.0.0.1 -p 5433` to `pg_dump` and `psql`.
+
+To upgrade, back up, get the new version and run `podman compose up -d --build`. The database is updated on start. There is no way back to an older version except restoring the backup.
+
 ## Development
 
 Needs Rust, Node 24, pnpm and a Postgres the tests may create databases in.

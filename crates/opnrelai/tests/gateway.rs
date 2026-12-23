@@ -42,7 +42,11 @@ impl Mock {
             });
             (headers, Body::from_stream(chunks)).into_response()
         }
-        let models = || async { Json(json!({ "data": [{ "id": "tiny" }, { "id": "vendor/big" }] })) };
+        // Like OpenRouter, which lists fewer models when it takes the caller for an Anthropic client.
+        let models = |headers: HeaderMap| async move {
+            let all = json!([{ "id": "tiny" }, { "id": "vendor/big" }]);
+            Json(json!({ "data": if headers.contains_key("anthropic-version") { json!([]) } else { all } }))
+        };
         let app = Router::new()
             .route("/v1/chat/completions", post(chat))
             .route("/v1/models", get(models))

@@ -365,7 +365,11 @@ async fn sync_models(state: &AppState, id: Uuid) -> anyhow::Result<()> {
     if kind == Kind::Anthropic {
         url += "?limit=1000";
     }
-    let mut req = state.http.get(url).timeout(Duration::from_secs(15)).header("anthropic-version", "2023-06-01");
+    let mut req = state.http.get(url).timeout(Duration::from_secs(15));
+    // Not for the others: OpenRouter answers this header with a short list in Anthropic's format.
+    if kind == Kind::Anthropic {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
     if let Some((key_id, sealed)) = key {
         let (name, value) = kind.credential(&state.vault.unseal(&sealed, key_id.as_bytes())?)?;
         req = req.header(name, value);
