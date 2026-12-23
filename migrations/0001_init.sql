@@ -195,6 +195,8 @@ create table provider_models (
     custom_first    boolean not null default false,  -- the custom price also beats the cost the provider reports
     context         bigint,                          -- how many tokens it can read, from the provider's own list
     catalog_context bigint,                          -- the same from the public list
+    loaded_context  bigint,                          -- what Ollama gave it when it last ran, often less than it could read
+    thinking        jsonb,                           -- how much it can be told to think, as models::Thinking; null when not known
     primary key (provider_id, model)
 );
 
@@ -378,6 +380,7 @@ create table chats (
     user_id    uuid not null references users on delete cascade,
     title      text not null,
     model      text not null,
+    effort     text,                                -- how much to think; null leaves it to the model
     servers    text[] not null,                     -- MCP servers switched on
     allowed    text[] not null default '{}',        -- tools that may run without asking first
     cost_nanos bigint,                              -- also counts replies that were replaced; null when no price is known
