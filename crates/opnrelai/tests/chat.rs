@@ -309,3 +309,37 @@ async fn permissions_and_limits_apply_to_chats() {
     assert!(messages(&said)[1]["error"].as_str().unwrap().contains("may not use"), "{said:?}");
     db.drop().await;
 }
+
+#[tokio::test]
+async fn files_are_sent_and_kept() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let model = Model::default();
+    n.add_provider(&model.start().await, json!({})).await;
+    let picture = json!({ "name": "cat.png", "kind": "image", "data": "data:image/png;base64,AA==" });
+
+    // A file is enough, and names the chat.
+    model.says(json!({ "content": "A cat" }));
+    let said = events(ask(&n, json!({ "files": [picture] })).await).await;
+    assert_eq!(said[0]["title"], "cat.png");
+    let id = said[0]["id"].as_str().unwrap();
+    assert_eq!(model.last()["messages"][1]["content"][0]["image_url"]["url"], picture["data"]);
+
+    // It is still there for the next question, next to a text file.
+    model.says(json!({ "content": "Yes" }));
+    let note = json!({ "name": "a.md", "kind": "text", "data": "# Cats" });
+    events(ask(&n, json!({ "chat": id, "text": "Same?", "files": [note] })).await).await;
+    let sent = model.last();
+    assert_eq!(sent["messages"][1]["content"][0]["type"], "image_url");
+    assert_eq!(sent["messages"][3]["content"], "<file name=\"a.md\">\n# Cats\n</file>\n\nSame?");
+    let (_, chat) = n.api("GET", &format!("/chats/{id}"), Value::Null).await;
+    assert_eq!((&chat["messages"][0]["files"][0], &chat["messages"][2]["files"][0]), (&picture, &note));
+    let (_, rest) = n.api("GET", &format!("/chats/{id}?from=2"), Value::Null).await;
+    assert_eq!(rest["messages"].as_array().unwrap()[..], chat["messages"].as_array().unwrap()[2..]);
+
+    let bad = json!({ "name": "x", "kind": "image", "data": "https://example.com/x.png" });
+    assert_eq!(ask(&n, json!({ "chat": id, "files": [bad] })).await.status(), 400);
+    assert_eq!(ask(&n, json!({ "chat": id, "files": vec![note; 11] })).await.status(), 400);
+    db.drop().await;
+}

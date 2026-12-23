@@ -181,9 +181,13 @@ export type ChatServer = { name: string; tools: number; personal: boolean; conne
 export type ChatOptions = { models: ChatModel[]; servers: ChatServer[]; logged: boolean };
 export type ChatRef = { id: string; title: string; model: string; servers: string[]; allowed: string[]; cost_nanos: number | null; busy: boolean; updated_at: string };
 export type ToolCall = { id: string; name: string; arguments: string; title?: string; server?: string | null };
+/** `data` is the text itself, or a data URL. */
+export type ChatFile = { name: string; kind: 'image' | 'pdf' | 'text'; data: string };
 export type ChatMessage = {
 	role: 'user' | 'assistant' | 'tool';
 	content: string;
+	/** Attached by the person. */
+	files?: ChatFile[];
 	/** Of a tool's result: the call it belongs to. */
 	id?: string;
 	failed?: boolean;
@@ -274,7 +278,9 @@ async function send(path: string, method: string, body: unknown, fetcher: Fetch,
 		throw new Error('Could not reach the server. Check that it is running.');
 	}
 	if (res.ok) return res;
-	const text: string = (await res.json().catch(() => null))?.error ?? `The server returned an error (${res.status}).`;
+	// Said by the server, or by a proxy in front of it that allows less.
+	const large = res.status === 413 ? 'That is too large to send.' : null;
+	const text: string = large ?? (await res.json().catch(() => null))?.error ?? `The server returned an error (${res.status}).`;
 	// While a page loads, SvelteKit shows this kind on the error page.
 	if (fetcher !== fetch) error(res.status, text);
 	throw new Error(text);

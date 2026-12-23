@@ -43,6 +43,9 @@ use uuid::Uuid;
 const MAX_ROUNDS: usize = 30;
 /// Characters of a tool's result that the model gets to see.
 const MAX_RESULT: usize = 100_000;
+/// Files that go with one message, and the size of them together. Providers refuse requests much larger.
+const MAX_FILES: usize = 10;
+const MAX_FILE_BYTES: usize = 30 * 1024 * 1024;
 /// What providers accept as the name of a tool.
 const MAX_NAME: usize = 64;
 /// How long a chat stays reserved for a node that is no longer there, and how often one that is says so.
@@ -191,12 +194,14 @@ async fn list(State(state): State<AppState>, m: Member, Query(q): Query<ListQuer
     Ok(Json(json!({ "chats": chats, "more": more })))
 }
 
-async fn load(state: &AppState, id: Uuid) -> Result<Vec<Value>, sqlx::Error> {
-    let rows: Vec<String> =
-        sqlx::query_scalar("select message::text from chat_messages where chat_id = $1 order by position")
-            .bind(id)
-            .fetch_all(&state.db)
-            .await?;
+async fn load(state: &AppState, id: Uuid, from: usize) -> Result<Vec<Value>, sqlx::Error> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "select message::text from chat_messages where chat_id = $1 and position >= $2 order by position",
+    )
+    .bind(id)
+    .bind(i32::try_from(from).unwrap_or(i32::MAX))
+    .fetch_all(&state.db)
+    .await?;
     Ok(rows.iter().filter_map(|r| serde_json::from_str(r).ok()).collect())
 }
 
@@ -205,11 +210,23 @@ async fn find(state: &AppState, m: &Member, id: Uuid) -> Result<ChatView> {
     Ok(chat.fetch_one(&state.db).await?)
 }
 
-async fn show(State(state): State<AppState>, m: Member, Path(id): Path<Uuid>) -> Result<Json<Value>> {
+#[derive(Deserialize)]
+struct ShowQuery {
+    /// Leaves out messages before this one, which can have large files.
+    #[serde(default)]
+    from: usize,
+}
+
+async fn show(
+    State(state): State<AppState>,
+    m: Member,
+    Path(id): Path<Uuid>,
+    Query(q): Query<ShowQuery>,
+) -> Result<Json<Value>> {
     // In this order, a reply that ends in between is fetched again instead of missed.
     let chat = find(&state, &m, id).await?;
     let mut out = json!(chat);
-    out["messages"] = load(&state, id).await?.into();
+    out["messages"] = load(&state, id, q.from).await?.into();
     Ok(Json(out))
 }
 
@@ -276,6 +293,9 @@ struct Ask {
     /// Drops everything from this message on, to change it or to get another reply.
     keep: Option<usize>,
     text: Option<String>,
+    /// What goes with the text.
+    #[serde(default)]
+    files: Vec<File>,
     model: String,
     #[serde(default)]
     servers: Vec<String>,
@@ -290,9 +310,52 @@ struct Ask {
     today: String,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum FileKind {
+    Image,
+    Pdf,
+    Text,
+}
+
+#[derive(Deserialize, Serialize)]
+struct File {
+    name: String,
+    kind: FileKind,
+    /// The text itself, or a data URL.
+    data: String,
+}
+
+fn check_files(files: Vec<File>) -> Result<Vec<File>> {
+    if files.len() > MAX_FILES {
+        return Err(ApiError::Invalid(format!("Attach up to {MAX_FILES} files at a time")));
+    }
+    if files.iter().map(|f| f.data.len()).sum::<usize>() > MAX_FILE_BYTES {
+        return Err(ApiError::Invalid("These files are too large together".into()));
+    }
+    let checked = files.into_iter().map(|f| {
+        let name: String = f.name.chars().filter(|c| !c.is_control()).take(200).collect();
+        let types: &[&str] = match f.kind {
+            FileKind::Text => return Ok(File { name, data: f.data.replace('\0', ""), ..f }),
+            FileKind::Image => &["image/png", "image/jpeg", "image/gif", "image/webp"],
+            FileKind::Pdf => &["application/pdf"],
+        };
+        let inside = f.data.strip_prefix("data:").and_then(|d| d.split_once(";base64,"));
+        let base64 = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+        if inside.is_some_and(|(t, d)| types.contains(&t) && !d.is_empty() && d.bytes().all(base64)) {
+            Ok(File { name, ..f })
+        } else {
+            Err(ApiError::Invalid(format!("{name} is not a picture, PDF or text file")))
+        }
+    });
+    checked.collect()
+}
+
 async fn reply(State(state): State<AppState>, m: Member, Json(req): Json<Ask>) -> Result<Response> {
     check_member(&m)?;
     let text = req.text.as_deref().map(|t| t.trim().replace('\0', "")).filter(|t| !t.is_empty());
+    let files = check_files(req.files)?;
+    let title = text.clone().or(files.first().map(|f| f.name.clone()));
     if req.model.is_empty() || req.model.len() > 500 {
         return Err(ApiError::Invalid("Choose a model".into()));
     }
@@ -316,11 +379,11 @@ async fn reply(State(state): State<AppState>, m: Member, Json(req): Json<Ask>) -
     };
     let mut guards = None;
     if !req.temporary {
-        let id = run.open(req.chat, text.as_deref()).await?;
+        let id = run.open(req.chat, title.as_deref()).await?;
         let place = (STOP.to_owned(), id.to_string());
         guards = Some((Busy::hold(state.clone(), id), Running::new(state.clone(), place, stop)));
     }
-    if let Err(e) = run.begin(req.keep, text).await {
+    if let Err(e) = run.begin(req.keep, text, files).await {
         run.close().await;
         return Err(e);
     }
@@ -395,10 +458,10 @@ impl Run {
     }
 
     /// Reserves a saved chat, or makes a new one.
-    async fn open(&mut self, id: Option<Uuid>, text: Option<&str>) -> Result<Uuid> {
+    async fn open(&mut self, id: Option<Uuid>, title: Option<&str>) -> Result<Uuid> {
         let (user, org) = (self.member.actor.user.id, self.member.org);
         let Some(id) = id else {
-            let title = title_from(text.ok_or_else(|| ApiError::Invalid("Write a message first".into()))?);
+            let title = title_from(title.ok_or_else(|| ApiError::Invalid("Write a message first".into()))?);
             let id = Uuid::now_v7();
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "insert into chats (id, user_id, org_id, title, model, servers, allowed, busy_until)
@@ -435,7 +498,7 @@ impl Run {
             return Err(ApiError::Conflict("A reply is still being written in this chat".into()));
         }
         self.chat = Some(id);
-        self.messages = match load(&self.state, id).await {
+        self.messages = match load(&self.state, id, 0).await {
             Ok(m) => m,
             Err(e) => {
                 self.close().await;
@@ -446,7 +509,7 @@ impl Run {
     }
 
     /// Applies what the person did: cut the chat short, or say something new.
-    async fn begin(&mut self, keep: Option<usize>, text: Option<String>) -> Result<()> {
+    async fn begin(&mut self, keep: Option<usize>, text: Option<String>, files: Vec<File>) -> Result<()> {
         if let Some(keep) = keep.filter(|k| *k < self.messages.len()) {
             self.messages.truncate(keep);
             if let Some(id) = self.chat {
@@ -457,12 +520,16 @@ impl Run {
                     .await?;
             }
         }
-        if let Some(text) = text {
+        if text.is_some() || !files.is_empty() {
             // Talking on instead of answering means no.
             for call in self.open_calls() {
                 self.push(tool_result(&call, NOT_ALLOWED, true)).await?;
             }
-            self.push(json!({ "role": "user", "content": text })).await?;
+            let mut message = json!({ "role": "user", "content": text.unwrap_or_default() });
+            if !files.is_empty() {
+                message["files"] = json!(files);
+            }
+            self.push(message).await?;
         }
         if self.messages.is_empty() {
             return Err(ApiError::Invalid("Write a message first".into()));
@@ -812,12 +879,18 @@ fn for_model(messages: &[Value], model: &str, system: String, cache: bool) -> Ve
         let said = m["content"].as_str().unwrap_or_default();
         match m["role"].as_str() {
             Some("user") => {
+                let mut parts: Vec<Value> = m["files"].as_array().into_iter().flatten().map(file_part).collect();
+                if !said.is_empty() {
+                    parts.push(json!({ "type": "text", "text": said }));
+                }
                 // A failed reply leaves two in a row, which some models refuse.
-                let text = match out.pop_if(|o| o["role"] == "user") {
-                    Some(o) => format!("{}\n\n{said}", o["content"].as_str().unwrap_or_default()),
-                    None => said.to_owned(),
-                };
-                out.push(json!({ "role": "user", "content": text }));
+                if let Some(Value::Array(before)) =
+                    out.last_mut().filter(|o| o["role"] == "user").map(|o| &mut o["content"])
+                {
+                    before.append(&mut parts);
+                } else {
+                    out.push(json!({ "role": "user", "content": parts }));
+                }
             }
             Some("assistant") => {
                 let calls = m["tool_calls"].as_array().map_or(&[][..], Vec::as_slice);
@@ -862,10 +935,31 @@ fn for_model(messages: &[Value], model: &str, system: String, cache: bool) -> Ve
             _ => {}
         }
     }
-    if cache && let Some(m) = out.iter_mut().rfind(|m| m["role"] == "user") {
-        m["content"] = part(m["content"].as_str().unwrap_or_default());
+    let mut newest = cache;
+    for m in out.iter_mut().rev().filter(|m| m["role"] == "user") {
+        let Value::Array(parts) = &mut m["content"] else { continue };
+        let newest = std::mem::take(&mut newest);
+        if parts.iter().all(|p| p["type"] == "text") {
+            // Servers with simpler chat templates only take a plain string.
+            let text = parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n\n");
+            m["content"] = if newest { part(&text) } else { text.into() };
+        } else if newest && let Some(p) = parts.iter_mut().rfind(|p| p["type"] == "text") {
+            p["cache_control"] = json!({ "type": "ephemeral" });
+        }
     }
     out
+}
+
+fn file_part(f: &Value) -> Value {
+    let (name, data) = (f["name"].as_str().unwrap_or_default(), &f["data"]);
+    match f["kind"].as_str() {
+        Some("image") => json!({ "type": "image_url", "image_url": { "url": data } }),
+        Some("pdf") => json!({ "type": "file", "file": { "filename": name, "file_data": data } }),
+        _ => {
+            let name = name.replace(['"', '<', '>'], "'");
+            json!({ "type": "text", "text": format!("<file name=\"{name}\">\n{}\n</file>", data.as_str().unwrap_or_default()) })
+        }
+    }
 }
 
 /// A model's reply, as it comes in.
@@ -1055,6 +1149,31 @@ mod tests {
         let other = for_model(&chat, "n", "S".into(), true);
         assert!(other[2].get("reasoning_content").is_none());
         assert_eq!(other[1]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn files_go_with_the_message() {
+        let file = |kind: &str, name: &str, data: &str| json!({ "kind": kind, "name": name, "data": data });
+        let chat = [
+            json!({ "role": "user", "content": "Sum up", "files": [file("text", "a\"b.md", "# Hi")] }),
+            json!({ "role": "assistant", "content": "Ok" }),
+            json!({ "role": "user", "content": "", "files": [file("image", "x.png", "data:image/png;base64,AA==")] }),
+            json!({ "role": "user", "content": "And?", "files": [file("pdf", "d.pdf", "data:application/pdf;base64,AA==")] }),
+        ];
+        let out = for_model(&chat, "m", "S".into(), true);
+        assert_eq!(out[1]["content"], "<file name=\"a'b.md\">\n# Hi\n</file>\n\nSum up");
+        let kinds: Vec<_> = out[3]["content"].as_array().unwrap().iter().map(|p| p["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["image_url", "file", "text"]);
+        assert_eq!(out[3]["content"][2]["cache_control"]["type"], "ephemeral");
+
+        let check = |kind: &str, data: &str| {
+            check_files(vec![serde_json::from_value(file(kind, "f", data)).unwrap()]).map(|f| f[0].data.clone())
+        };
+        assert_eq!(check("text", "a\0b").unwrap(), "ab");
+        assert!(check("image", "data:image/png;base64,AA==").is_ok());
+        for bad in ["https://example.com/x.png", "data:image/svg+xml;base64,AA==", "data:image/png;base64,\"", ""] {
+            assert!(check("image", bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

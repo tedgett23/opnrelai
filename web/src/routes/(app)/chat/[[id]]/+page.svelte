@@ -2,11 +2,13 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { onDestroy, onMount, tick, untrack } from 'svelte';
-	import { api, chatReply, count, message, money, type Chat, type ChatMessage, type ChatOptions } from '#lib/api.ts';
+	import { api, chatReply, count, message, money, type Chat, type ChatFile, type ChatMessage, type ChatOptions } from '#lib/api.ts';
+	import { MAX_FILES, readFile } from '#lib/files.ts';
 	import Copy from '#lib/components/Copy.svelte';
 	import Markdown from '#lib/components/Markdown.svelte';
-	import { ArrowDown, ArrowUp, Clock, Ghost, LoaderCircle, Pencil, RefreshCw, Square, X } from '@lucide/svelte';
+	import { ArrowDown, ArrowUp, Clock, Ghost, LoaderCircle, Paperclip, Pencil, RefreshCw, Square, X } from '@lucide/svelte';
 	import Call from './Call.svelte';
+	import Files from './Files.svelte';
 	import History from './History.svelte';
 	import ModelPicker from './ModelPicker.svelte';
 	import ToolPicker from './ToolPicker.svelte';
@@ -32,9 +34,11 @@
 	/** The reply so far. */
 	let live = $state({ text: '', thinking: '', calling: false });
 	let draft = $state(''), editing = $state<number | null>(null), answers = $state<Record<string, boolean>>({});
+	/** Large, and never changed in place. */
+	let files = $state.raw<ChatFile[]>([]), reading = $state(0), dragging = $state(false);
 	let showHistory = $state(false), choosing = $state(false);
 	let history: History;
-	let box: HTMLTextAreaElement, scroller: HTMLElement;
+	let box: HTMLTextAreaElement, scroller: HTMLElement, chooser: HTMLInputElement;
 
 	const known = $derived(options?.models.find((m) => m.id === model));
 	const usable = $derived(options?.servers.filter((s) => s.connected && s.tools > 0).map((s) => s.name) ?? []);
@@ -103,7 +107,11 @@
 	async function watch() {
 		const asked = id;
 		try {
-			const chat = await api<Chat>(`/chats/${asked}`);
+			// What was asked is here already, and can have large files.
+			const from = messages.findLastIndex((m) => m.role === 'user') + 1;
+			let chat = await api<Chat>(`/chats/${asked}?from=${from}`);
+			if (chat.busy) chat.messages = [...messages.slice(0, from), ...chat.messages];
+			else chat = await api<Chat>(`/chats/${asked}`);
 			if (id !== asked) return;
 			notice = '';
 			show(chat);
@@ -121,7 +129,7 @@
 	}
 
 	// ---- Asking ----
-	async function ask(what: { text?: string; keep?: number; answers?: Record<string, boolean> }) {
+	async function ask(what: { text?: string; files?: ChatFile[]; keep?: number; answers?: Record<string, boolean> }) {
 		if (busy || !model) return;
 		busy = true;
 		notice = '';
@@ -137,7 +145,10 @@
 			recent = [model, ...recent.filter((r) => r !== model)].slice(0, 5);
 			localStorage.setItem(MODELS, JSON.stringify(recent));
 			if (what.keep !== undefined) messages = messages.slice(0, what.keep);
-			if (what.text) draft = '';
+			if (what.text !== undefined) {
+				draft = '';
+				files = [];
+			}
 			editing = null;
 			answers = {};
 			stuck = true;
@@ -190,8 +201,34 @@
 	}
 	function send() {
 		const text = draft.trim();
+		if (reading || (!text && !files.length)) return;
 		if (!model) choosing = true;
-		else if (text) ask({ text, keep: editing ?? undefined });
+		else ask({ text, files, keep: editing ?? undefined });
+	}
+	async function attach(list: Iterable<File>) {
+		notice = '';
+		const chosen = [...list];
+		const room = Math.max(0, MAX_FILES - files.length - reading);
+		if (chosen.length > room) notice = `Attach up to ${MAX_FILES} files at a time.`;
+		const mine = chosen.slice(0, room);
+		reading += mine.length;
+		// One at a time, as large pictures take a lot of memory.
+		for (const f of mine) {
+			try {
+				files = [...files, await readFile(f)];
+			} catch (e) {
+				notice = message(e);
+			}
+			reading--;
+		}
+		box?.focus();
+	}
+	const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
+	function paste(e: ClipboardEvent) {
+		// Office programs add a picture of the text that was copied.
+		if (!e.clipboardData?.files.length || e.clipboardData.types.includes('text/plain')) return;
+		e.preventDefault();
+		attach(e.clipboardData.files);
 	}
 	async function stop() {
 		if (id) {
@@ -219,6 +256,7 @@
 	function edit(at: number) {
 		editing = at;
 		draft = messages[at].content;
+		files = $state.snapshot(messages[at].files) ?? [];
 		box.focus();
 	}
 	function key(e: KeyboardEvent) {
@@ -282,7 +320,14 @@
 <svelte:head><title>Chat · OpnRelAI</title></svelte:head>
 
 <div class="relative flex h-full">
-	<section class="flex min-w-0 flex-1 flex-col" aria-label="Chat">
+	<!-- Files can be dropped anywhere here, as the box alone is easy to miss. -->
+	<section
+		class="relative flex min-w-0 flex-1 flex-col" aria-label="Chat"
+		ondragover={(e) => { if (hasFiles(e)) { e.preventDefault(); dragging = true; } }}
+		ondragleave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) dragging = false; }}
+		ondrop={(e) => { if (!hasFiles(e)) return; e.preventDefault(); dragging = false; attach(e.dataTransfer!.files); }}
+	>
+		{#if dragging}<div class="pointer-events-none absolute inset-2 z-10 grid place-items-center rounded-2xl border-2 border-dashed border-accent bg-tint/90 font-medium text-accent">Drop files to attach them</div>{/if}
 		<header class="flex items-center gap-1 border-b border-line px-2 py-2 md:px-4">
 			{#if options}<ModelPicker models={options.models} {recent} bind:open={choosing} value={model} onpick={(m) => ((model = m), box.focus())} />{/if}
 			<div class="ml-auto flex shrink-0 items-center gap-1">
@@ -317,8 +362,9 @@
 					{#each messages as m, i (i)}
 						{#if m.role === 'user'}
 							<div class="group mt-8 flex flex-col items-end first:mt-0">
-								<p class={['max-w-[85%] rounded-2xl bg-tint px-4 py-2.5 wrap-anywhere whitespace-pre-wrap', editing === i && 'outline-2 outline-accent']}>{m.content}</p>
-								<div class="mt-1 flex opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100"><Copy text={m.content} small />{#if !busy}<button class="icon-btn" aria-label="Edit message" title="Edit" onclick={() => edit(i)}><Pencil size={14} /></button>{/if}</div>
+								{#if m.files?.length}<div class={['mb-1.5 flex max-w-[85%] flex-wrap justify-end gap-2 rounded-xl', editing === i && !m.content && 'outline-2 outline-accent']}><Files files={m.files} /></div>{/if}
+								{#if m.content}<p class={['max-w-[85%] rounded-2xl bg-tint px-4 py-2.5 wrap-anywhere whitespace-pre-wrap', editing === i && 'outline-2 outline-accent']}>{m.content}</p>{/if}
+								<div class="mt-1 flex opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100">{#if m.content}<Copy text={m.content} small />{/if}{#if !busy}<button class="icon-btn" aria-label="Edit message" title="Edit" onclick={() => edit(i)}><Pencil size={14} /></button>{/if}</div>
 							</div>
 						{:else if m.role === 'assistant'}
 							<div class="mt-2 wrap-anywhere">
@@ -356,12 +402,19 @@
 			{#if notice}<p class="warning mb-2" role="alert">{notice}</p>{/if}
 			{#if full !== null && full >= 80}<p class="mb-2 px-1 text-xs text-warn">This chat takes up {percent} of what the model can read. Start a new one soon.</p>{/if}
 			<form class="panel focus-within:border-accent" onsubmit={(e) => (e.preventDefault(), send())}>
-				{#if editing !== null}<p class="flex items-center justify-between border-b border-line px-4 py-1.5 text-xs text-muted">Sending this replaces what came after it<button type="button" class="icon-btn" aria-label="Cancel editing" onclick={() => ((editing = null), (draft = ''))}><X size={14} /></button></p>{/if}
-				<textarea bind:this={box} bind:value={draft} onkeydown={key} rows="1" class="field-sizing-content block max-h-[35dvh] min-h-11 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-base outline-none placeholder:text-muted md:text-[0.95rem]" placeholder={temporary ? 'Message, without saving it' : 'Message'} aria-label="Message"></textarea>
+				{#if editing !== null}<p class="flex items-center justify-between border-b border-line px-4 py-1.5 text-xs text-muted">Sending this replaces what came after it<button type="button" class="icon-btn" aria-label="Cancel editing" onclick={() => ((editing = null), (draft = ''), (files = []))}><X size={14} /></button></p>{/if}
+				{#if files.length || reading}
+					<div class="flex flex-wrap items-center gap-2.5 px-4 pt-3.5"><Files {files} onremove={(at) => (files = files.filter((_, i) => i !== at))} />{#if reading}<LoaderCircle size={18} class="animate-spin text-muted" aria-label="Reading files" />{/if}</div>
+				{/if}
+				<textarea bind:this={box} bind:value={draft} onkeydown={key} onpaste={paste} rows="1" class="field-sizing-content block max-h-[35dvh] min-h-11 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-base outline-none placeholder:text-muted md:text-[0.95rem]" placeholder={temporary ? 'Message, without saving it' : 'Message'} aria-label="Message"></textarea>
 				<div class="flex items-center justify-between px-2 pb-2">
-					{#if options?.servers.length}<ToolPicker servers={options.servers} bind:chosen={servers} onchange={() => localStorage.setItem(SERVERS, JSON.stringify(servers))} />{:else}<span></span>{/if}
+					<div class="flex min-w-0 items-center gap-1">
+						<input bind:this={chooser} type="file" multiple hidden onchange={(e) => { attach(e.currentTarget.files ?? []); e.currentTarget.value = ''; }} />
+						<button type="button" class="icon-btn" aria-label="Attach files" title="Attach pictures, PDFs or text files" onclick={() => chooser.click()}><Paperclip size={17} /></button>
+						{#if options?.servers.length}<ToolPicker servers={options.servers} bind:chosen={servers} onchange={() => localStorage.setItem(SERVERS, JSON.stringify(servers))} />{/if}
+					</div>
 					{#if busy}<button type="button" class="btn btn-primary rounded-full p-2!" aria-label="Stop" title="Stop" onclick={stop}><Square size={15} fill="currentColor" /></button>
-					{:else}<button class="btn btn-primary rounded-full p-2!" disabled={!draft.trim()} aria-label="Send" title="Send"><ArrowUp size={16} /></button>{/if}
+					{:else}<button class="btn btn-primary rounded-full p-2!" disabled={reading > 0 || (!draft.trim() && !files.length)} aria-label="Send" title="Send"><ArrowUp size={16} /></button>{/if}
 				</div>
 			</form>
 		</div>

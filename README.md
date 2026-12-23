@@ -53,6 +53,7 @@ OpenAI, Anthropic, Google Gemini, Azure, Amazon Bedrock, OpenRouter, Groq, Mistr
 Everyone in an organization can chat at `/chat`, without a key, with the models and MCP tools they have access to. Their limits apply, and requests are logged under the name *Chat*, counted to the person and the organization but not to a team.
 
 - **Tools** are switched on per server. Ones that say they only read run by themselves. Others ask first, each time or once per chat.
+- **Attachments** are added with the paperclip, by pasting, or by dropping them in the chat: pictures, PDFs, and any kind of text file. Text works with every model. Pictures need a model that can see, and PDFs one whose provider takes them, such as OpenAI, Anthropic or OpenRouter. Pictures are made smaller first, which also removes hidden details such as where they were taken.
 - **History** is private: nobody else can open it in OpnRelAI, administrators included. It is stored unencrypted in Postgres until it is deleted.
 - **Temporary chats** are not stored. If saving content is on, their messages are still in the request logs, like those of any other request.
 - **Context** is shown as a share when the provider or LiteLLM's list says how much a model can read, and as a number of tokens otherwise.
@@ -155,7 +156,7 @@ Run any number of nodes against the same Postgres with the **same `OPNRELAI_MAST
 
 ## Putting it on the internet
 
-- Put it behind a reverse proxy with HTTPS and set `SECURE_COOKIES=true`.
+- Put it behind a reverse proxy with HTTPS and set `SECURE_COOKIES=true`. Let it pass requests of 64 MB: nginx stops at 1 MB unless you set `client_max_body_size`, which is too little for attachments.
 - After 10 wrong passwords for an account, new tries are refused for up to 15 minutes. Browsers the person has signed in from before are counted on their own, so someone guessing cannot lock them out there. Single sign-on is not affected.
 
 ## Backups and upgrades
