@@ -93,7 +93,7 @@
 	<div class={['panel overflow-x-auto transition-opacity', navigating.to?.url.pathname === '/logs' && 'opacity-50']}>
 		<table class="w-full">
 			<thead><tr><th>Time</th><th>Model or tool</th><th>Key</th><th>Result</th><th class="text-right">Tokens in / out</th><th class="text-right">Cost</th><th class="text-right">Duration</th></tr></thead>
-			<tbody class="tabular-nums">
+			<tbody class="tabular-nums [&_td]:py-2">
 				{#each logs as l (l.id)}
 					<tr class="relative hover:bg-page">
 						<td class="whitespace-nowrap"><a href="/logs/{l.id}" class="after:absolute after:inset-0">{time(l.ts)}</a></td>

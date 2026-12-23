@@ -1,7 +1,7 @@
 <script lang="ts">
 	// One measure over time. The hover readout is also reachable by keyboard and as a table.
 	type Point = { label: string; value: number };
-	let { title, points, format, color = "var(--accent)" }: { title: string; color?: string; points: Point[]; format: (n: number) => string } = $props();
+	let { title, points, format, color = 'var(--accent)' }: { title: string; points: Point[]; format: (n: number) => string; color?: string } = $props();
 
 	let width = $state(400);
 	let active = $state<number | null>(null);
@@ -14,7 +14,8 @@
 		const unit = 10 ** Math.floor(Math.log10(max / 2));
 		return 2 * unit * [1, 2, 5, 10].find((m) => 2 * m * unit >= max * 0.999)!;
 	});
-	const band = $derived((width - LEFT) / points.length);
+	// The width is zero for a moment while the page is being put together.
+	const band = $derived(Math.max(0, width - LEFT) / points.length);
 	const bar = $derived(Math.max(1, Math.min(24, band * 0.72)));
 	const y = (v: number) => TOP + (H - TOP - BOTTOM) * (1 - (top ? v / top : 0));
 	const every = $derived(Math.ceil(points.length / Math.max(2, Math.floor((width - LEFT) / 80))));

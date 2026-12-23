@@ -11,11 +11,11 @@
 	--color-danger: var(--danger);
 	--color-warn: var(--warn);
 	--color-warn-soft: var(--warn-soft);
+	--color-tint: var(--tint);
+	--color-mint: var(--mint);
 }
 
 :root {
-	--tint: light-dark(#ebe9ff, #312c54);
-	--mint: light-dark(#13887c, #59d6c2);
 	--font-sans: system-ui, sans-serif;
 	accent-color: var(--accent);
 	color-scheme: light dark;
@@ -26,6 +26,8 @@
 	--muted: light-dark(#62677d, #a6aabe);
 	--accent: light-dark(#5848d8, #aba1ff);
 	--on-accent: light-dark(#ffffff, #191338);
+	--tint: light-dark(#ebe9ff, #312c54);
+	--mint: light-dark(#13887c, #59d6c2);
 	--danger: light-dark(#b42318, #f98a80);
 	--warn: light-dark(#8a4b08, #f5c26b);
 	--warn-soft: light-dark(#fff6e5, #2b2212);
@@ -39,6 +41,8 @@
 
 @layer components {
 	h1 { font-size: 1.65rem; line-height: 1.25; letter-spacing: -.04em; font-weight: 650; }
+	/* Leaves room for a button beside the title on phones. */
+	@media (width < 40rem) { h1 { font-size: 1.4rem; } }
 	h2 { letter-spacing: -.02em; }
 	.panel, .btn, .field { box-shadow: 0 2px 4px #16173806, 0 1px 1px #16173804; }
 	.btn, .icon-btn, nav a { transition: background-color .15s, color .15s, border-color .15s; }

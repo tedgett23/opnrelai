@@ -69,13 +69,13 @@
 						<a
 							{href}
 							aria-current={current(href) ? 'page' : undefined}
-							class={['flex items-center gap-3 rounded-lg px-3 py-2 whitespace-nowrap', current(href) ? 'bg-[var(--tint)] font-semibold text-accent' : 'text-muted hover:bg-panel hover:text-ink']}
+							class={['flex items-center gap-3 rounded-lg px-3 py-2 whitespace-nowrap', current(href) ? 'bg-tint font-semibold text-accent' : 'text-muted hover:bg-panel hover:text-ink']}
 						><Icon size={17} />{label}</a>
 					{/each}
 				{/each}
 			</nav>
 			<div class="mt-2 flex items-center justify-between gap-2 border-t border-line px-1 pt-4 md:mt-auto">
-				<span class="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--tint)] font-semibold text-accent uppercase" aria-hidden="true">{(data.status.user?.name || data.status.user?.email)?.[0]}</span>
+				<span class="grid size-8 shrink-0 place-items-center rounded-full bg-tint font-semibold text-accent uppercase" aria-hidden="true">{(data.status.user?.name || data.status.user?.email)?.[0]}</span>
 				<div class="min-w-0 flex-1">
 					<a href="/account" class="block truncate text-xs font-medium hover:text-accent" title="Your account">{data.status.user?.email}</a>
 					<p class="text-xs text-muted">Version {data.status.version}</p>
