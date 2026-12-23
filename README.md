@@ -43,7 +43,16 @@ export ANTHROPIC_AUTH_TOKEN=sk-opn-...
 
 Every request is logged with its model, tokens, cost and timing, and kept for 30 days by default. Prompts, responses and header values are **not** saved unless you turn that on in the settings.
 
-Costs are estimates: token counts times a price list built into the program, or the cost OpenRouter reports. Set your own price for any model under Providers. `scripts/update-catalog.py` refreshes the built-in list.
+The cost of a request comes from the first of these that has one:
+
+1. The cost the provider reported for it, as OpenRouter does.
+2. Your own price for the model, set under *Providers*. Tick *Use this even when the provider reports a cost* to put it first.
+3. The provider's published price. Read from OpenRouter, DeepInfra, Novita and others that use one of their formats.
+4. LiteLLM's public price list, for OpenAI, Anthropic and custom endpoints it knows by address, such as Groq, Mistral or Together.
+
+Models and prices are refreshed once a day. Nothing about you or your usage is sent along. Without internet access, a list built into the program is used for OpenAI and Anthropic; `scripts/update-catalog.py` updates that one.
+
+To give one organization its own prices, add a provider that only it can use, and set and tick your prices there. Do not write invoices from the logs: they are dropped when Postgres cannot keep up, and deleted after a while. Providers' replies can also show their own cost.
 
 If Postgres is down, up to 20,000 logs (or 256 MB) wait in memory on each node. Logs past that limit are dropped, and waiting ones are lost if the node stops before Postgres returns.
 
@@ -107,7 +116,7 @@ Add MCP servers under *MCP servers*, and point apps at one address with a virtua
 
 ## Settings
 
-These are the program's own variables. With compose, put `PORT`, `DB_PASSWORD`, `MASTER_KEY` or `SECURE_COOKIES` in a `.env` file instead.
+These are the program's own variables. With compose, put `PORT`, `DB_PASSWORD`, `MASTER_KEY`, `SECURE_COOKIES` or `PRICE_LIST_URL` in a `.env` file instead.
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -119,6 +128,7 @@ These are the program's own variables. With compose, put `PORT`, `DB_PASSWORD`, 
 | `OPNRELAI_MAX_BODY_MB` | `64` | |
 | `OPNRELAI_UPSTREAM_IDLE_SECS` | `600` | How long a provider may stay silent |
 | `OPNRELAI_DRAIN_SECS` | `30` | How long running requests get to finish on shutdown |
+| `OPNRELAI_PRICE_LIST_URL` | LiteLLM's list | A price list in LiteLLM's format, such as `https://getbifrost.ai/datasheet`, or `off` |
 | `OPNRELAI_LOG` | `info` | |
 
 ## Several nodes

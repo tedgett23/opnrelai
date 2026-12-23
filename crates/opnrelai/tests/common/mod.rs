@@ -44,6 +44,10 @@ impl Db {
     }
 
     pub async fn node(&self, master_key: &str) -> anyhow::Result<Node> {
+        self.node_with_prices(master_key, None).await
+    }
+
+    pub async fn node_with_prices(&self, master_key: &str, list: Option<String>) -> anyhow::Result<Node> {
         let config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             database_url: self.url.clone(),
@@ -53,6 +57,7 @@ impl Db {
             max_body_bytes: 1024 * 1024,
             upstream_idle_timeout: Duration::from_secs(5),
             drain_timeout: Duration::from_secs(1),
+            price_list_url: list,
             runner: env!("CARGO_BIN_EXE_opnrelai").into(),
         };
         let url = serve(app(AppState::start(config).await?)).await;

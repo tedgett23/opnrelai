@@ -3,14 +3,13 @@ use crate::{
     access::{Admin, Member, Perm, audit},
     auth,
     error::ApiError,
-    keys, mcp, people,
+    keys, mcp, models, people,
     pricing::{self, Price},
     snapshot::Kind,
     sso,
     state::AppState,
     stats,
 };
-use anyhow::Context;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State},
@@ -22,7 +21,6 @@ use http::{HeaderName, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, types::Json as Jsonb};
-use std::time::Duration;
 use uuid::Uuid;
 
 pub type Result<T, E = ApiError> = std::result::Result<T, E>;
@@ -235,7 +233,7 @@ async fn create_provider(
     audit(&mut tx, &actor.user, None, "provider.create", &name, details).await?;
     tx.commit().await?;
     // The provider is saved either way: some endpoints have no model list, and the key can be fixed later.
-    let warning = sync_models(&state, id).await.err().map(|e| e.to_string());
+    let warning = models::sync(&state, id, false).await.err().map(|e| e.to_string());
     saved(&state).await;
     Ok((StatusCode::CREATED, Json(json!({ "provider": provider(&state, id).await?, "warning": warning }))))
 }
@@ -321,127 +319,37 @@ async fn delete_provider(
 
 async fn sync_provider(State(state): State<AppState>, _: Admin, Path(id): Path<Uuid>) -> Result<Json<ProviderView>> {
     provider(&state, id).await?;
-    sync_models(&state, id).await.map_err(|e| ApiError::Invalid(e.to_string()))?;
+    models::sync(&state, id, false).await.map_err(|e| ApiError::Invalid(e.to_string()))?;
     saved(&state).await;
     Ok(Json(provider(&state, id).await?))
-}
-
-/// OpenRouter's prices, in USD per token and written as strings.
-fn listed_price(p: &Value) -> Option<Price> {
-    let n = |k: &str| p[k].as_str()?.parse::<f64>().ok().map(|v| (v * 1e12).round() / 1e6);
-    let price = Price {
-        input: n("prompt")?,
-        output: n("completion")?,
-        cache_read: n("input_cache_read"),
-        cache_write: n("input_cache_write"),
-        cache_write_1h: n("input_cache_write_1h"),
-        long: None,
-    };
-    // Routers that pick a model for you list -1, meaning it depends.
-    price.valid().then_some(price)
-}
-
-/// Replaces the stored model list with the provider's own. Errors are worded for the UI.
-async fn sync_models(state: &AppState, id: Uuid) -> anyhow::Result<()> {
-    #[derive(Deserialize)]
-    struct List {
-        data: Vec<Model>,
-    }
-    #[derive(Deserialize)]
-    struct Model {
-        id: String,
-        #[serde(default)]
-        pricing: Value,
-    }
-    let (base, kind): (String, String) =
-        sqlx::query_as("select base_url, kind from providers where id = $1").bind(id).fetch_one(&state.db).await?;
-    let kind = Kind::parse(&kind).context("unknown provider type")?;
-    let key: Option<(Uuid, Vec<u8>)> =
-        sqlx::query_as("select id, key_enc from provider_keys where provider_id = $1 order by created_at, id limit 1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?;
-    let mut url = format!("{base}/models");
-    if kind == Kind::Anthropic {
-        url += "?limit=1000";
-    }
-    let mut req = state.http.get(url).timeout(Duration::from_secs(15));
-    // Not for the others: OpenRouter answers this header with a short list in Anthropic's format.
-    if kind == Kind::Anthropic {
-        req = req.header("anthropic-version", "2023-06-01");
-    }
-    if let Some((key_id, sealed)) = key {
-        let (name, value) = kind.credential(&state.vault.unseal(&sealed, key_id.as_bytes())?)?;
-        req = req.header(name, value);
-    }
-    let mut res = req.send().await.map_err(|e| {
-        tracing::warn!("model list request failed: {:#}", anyhow::Error::from(e));
-        anyhow::anyhow!("Could not reach the provider to list its models. Check the URL")
-    })?;
-    match res.status() {
-        s if s.is_success() => {}
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => anyhow::bail!("The provider rejected the API key"),
-        s => anyhow::bail!("The provider did not return a model list (HTTP {})", s.as_u16()),
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = res.chunk().await.context("The provider's model list was cut off")? {
-        body.extend_from_slice(&chunk);
-        anyhow::ensure!(body.len() <= 16 * 1024 * 1024, "The provider's model list is too large");
-    }
-    let list: List =
-        serde_json::from_slice(&body).context("The provider returned a model list in an unknown format")?;
-    let prices: Vec<Option<Value>> = list
-        .data
-        .iter()
-        .map(|m| listed_price(&m.pricing).map(|p| serde_json::to_value(p).expect("a price is valid JSON")))
-        .collect();
-    let models: Vec<String> = list.data.into_iter().map(|m| m.id).collect();
-    let mut tx = state.db.begin().await?;
-    sqlx::query("delete from provider_models where provider_id = $1 and custom_price is null and model <> all($2)")
-        .bind(id)
-        .bind(&models)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("update provider_models set listed = false where provider_id = $1 and model <> all($2)")
-        .bind(id)
-        .bind(&models)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "insert into provider_models (provider_id, model, list_price)
-         select distinct on (m) $1, m, p from unnest($2::text[], $3::jsonb[]) as t (m, p)
-         on conflict (provider_id, model) do update set listed = true, list_price = excluded.list_price",
-    )
-    .bind(id)
-    .bind(&models)
-    .bind(&prices)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 #[derive(Serialize)]
 struct ModelView {
     model: String,
     price: Option<Price>,
-    custom: bool,
+    /// `custom`, `provider` for the provider's own price, or `list` for the public price list.
+    source: Option<&'static str>,
+    /// The custom price beats the cost the provider reports.
+    first: bool,
 }
 
 async fn list_models(State(state): State<AppState>, _: Admin, Path(id): Path<Uuid>) -> Result<Json<Vec<ModelView>>> {
     let kind = Kind::parse(&provider(&state, id).await?.kind);
-    type Row = (String, Option<Jsonb<Price>>, Option<Jsonb<Price>>);
+    type Row = (String, Option<Jsonb<Price>>, Option<Jsonb<Price>>, Option<Jsonb<Price>>, bool);
     let rows: Vec<Row> = sqlx::query_as(
-        "select model, list_price, custom_price from provider_models where provider_id = $1 order by model",
+        "select model, custom_price, list_price, catalog_price, custom_first from provider_models
+         where provider_id = $1 order by model",
     )
     .bind(id)
     .fetch_all(&state.db)
     .await?;
-    let view = |(model, listed, custom): Row| {
-        let is_custom = custom.is_some();
+    let view = |(model, custom, listed, catalog, first): Row| {
         let known = || pricing::known(kind?, &model).map(|m| m.price.clone());
-        let price = custom.or(listed).map(|p| p.0).or_else(known);
-        ModelView { model, price, custom: is_custom }
+        let found = custom.map(|p| ("custom", p.0)).or_else(|| listed.map(|p| ("provider", p.0)));
+        let found = found.or_else(|| catalog.map(|p| p.0).or_else(known).map(|p| ("list", p)));
+        let (source, price) = found.unzip();
+        ModelView { model, price, source, first }
     };
     Ok(Json(rows.into_iter().map(view).collect()))
 }
@@ -451,6 +359,9 @@ struct SetPrice {
     model: String,
     /// Null goes back to the standard price.
     price: Option<Price>,
+    /// Use this even when the provider reports what a request cost.
+    #[serde(default)]
+    first: bool,
 }
 
 async fn set_price(
@@ -467,16 +378,19 @@ async fn set_price(
     if req.price.as_ref().is_some_and(|p| !p.valid()) {
         return Err(ApiError::Invalid("Prices must be zero or more, in USD per million tokens".into()));
     }
-    let details = json!({ "price": req.price });
+    let first = req.first && req.price.is_some();
+    let details = json!({ "price": req.price, "first": first });
     let mut tx = state.db.begin().await?;
     audit(&mut tx, &actor.user, None, "price.update", &format!("{name}/{model}"), details).await?;
     sqlx::query(
-        "insert into provider_models (provider_id, model, listed, custom_price) values ($1, $2, false, $3)
-         on conflict (provider_id, model) do update set custom_price = excluded.custom_price",
+        "insert into provider_models (provider_id, model, listed, custom_price, custom_first) values ($1, $2, false, $3, $4)
+         on conflict (provider_id, model) do update
+            set custom_price = excluded.custom_price, custom_first = excluded.custom_first",
     )
     .bind(id)
     .bind(model)
     .bind(req.price.map(Jsonb))
+    .bind(first)
     .execute(&mut *tx)
     .await?;
     sqlx::query("delete from provider_models where provider_id = $1 and not listed and custom_price is null")

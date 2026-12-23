@@ -805,3 +805,109 @@ async fn passwords_cannot_be_guessed() {
     }
     db.drop().await;
 }
+
+/// Lists models with prices, and reports a cost of $5 for `reports`.
+#[derive(Clone, Default)]
+struct Shop(Arc<Mutex<Value>>);
+
+impl Shop {
+    async fn start(&self) -> String {
+        let (list, own) = (self.clone(), self.clone());
+        let chat = async |Json(req): Json<Value>| {
+            let mut usage = json!({ "prompt_tokens": 1_000_000, "completion_tokens": 0 });
+            if req["model"] == "reports" {
+                usage["cost"] = 5.0.into();
+            }
+            Json(json!({ "choices": [], "usage": usage }))
+        };
+        let router = Router::new()
+            .route("/v1/models", get(async move || Json(json!({ "data": own.0.lock().unwrap()["models"] }))))
+            .route("/list", get(async move || Json(list.0.lock().unwrap()["list"].clone())))
+            .route("/v1/chat/completions", post(chat));
+        serve(router).await
+    }
+}
+
+#[tokio::test]
+async fn prices_are_refreshed_and_ranked() {
+    let db = Db::new().await;
+    let shop = Shop::default();
+    let own = |usd: &str| json!({ "prompt": usd, "completion": "0" });
+    let listed = |usd: f64| json!({ "litellm_provider": "openai", "mode": "chat", "input_cost_per_token": usd });
+    *shop.0.lock().unwrap() = json!({
+        "models": [{ "id": "reports", "pricing": own("0.000002") }, { "id": "both", "pricing": own("0.000002") }, { "id": "plain" }, { "id": "unknown" }],
+        "list": { "both": listed(3e-6), "plain": listed(3e-6), "reports": listed(3e-6) },
+    });
+    let url = shop.start().await;
+    let list = Some(format!("{url}/list"));
+    let mut n = db.node_with_prices(KEY_A, list.clone()).await.unwrap();
+    n.setup().await;
+    let pool = sqlx::PgPool::connect(&db.url).await.unwrap();
+    for _ in 0..100 {
+        let ready: bool = sqlx::query_scalar("select exists(select 1 from price_list)").fetch_one(&pool).await.unwrap();
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let id = n.named_provider("p", "openai", &format!("{url}/v1"), &[]).await;
+    let path = format!("/providers/{id}/models");
+    let prices = async || {
+        let all = n.ok("GET", &path, Value::Null).await;
+        let row = |m: &Value| format!("{}:{}:{}", m["model"], m["source"], m["price"]["input"]).replace('"', "");
+        all.as_array().unwrap().iter().map(row).collect::<Vec<_>>()
+    };
+    assert_eq!(prices().await, ["both:provider:2.0", "plain:list:3.0", "reports:provider:2.0", "unknown:null:null"]);
+
+    let (_, key) = n.add_key().await;
+    let mut asked = 0;
+    let mut cost = async |model: &str| {
+        assert_eq!(n.ask(&key, &format!("p/{model}")).await, 200);
+        asked += 1;
+        n.log(asked).await["cost_nanos"].as_i64().map(|c| c / 1_000_000_000)
+    };
+    let set = async |model: &str, first: bool| {
+        let body = json!({ "model": model, "price": { "input": 7.0 }, "first": first });
+        assert_eq!(n.api("PUT", &path, body).await.0, 204);
+    };
+    assert_eq!((cost("reports").await, cost("both").await), (Some(5), Some(2)));
+    assert_eq!((cost("plain").await, cost("unknown").await), (Some(3), None));
+    // Your own price comes after the reported cost, unless you say otherwise.
+    set("reports", false).await;
+    set("both", false).await;
+    assert_eq!((cost("reports").await, cost("both").await), (Some(5), Some(7)));
+    set("reports", true).await;
+    assert_eq!(cost("reports").await, Some(7));
+
+    // A day later, a node fetches it all again. Prices of your own stay.
+    {
+        let mut s = shop.0.lock().unwrap();
+        s["list"]["plain"] = listed(4e-6);
+        s["models"] = json!([{ "id": "reports" }, { "id": "plain" }, { "id": "new", "pricing": own("0.000009") }]);
+    }
+    let day = async || {
+        sqlx::query("update refreshes set due_at = now()").execute(&pool).await.unwrap();
+        drop(db.node_with_prices(KEY_A, list.clone()).await.unwrap());
+        for _ in 0..100 {
+            let q = "select count(*) from refreshes where due_at <= now() + interval '1 minute'";
+            if sqlx::query_scalar::<_, i64>(q).fetch_one(&pool).await.unwrap() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The last one is claimed before its work is done.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    day().await;
+    let after = ["both:custom:7.0", "new:provider:9.0", "plain:list:4.0", "reports:custom:7.0"];
+    assert_eq!(prices().await, after);
+
+    // Broken answers change nothing, and are tried again sooner.
+    *shop.0.lock().unwrap() = json!({ "models": [], "list": {} });
+    day().await;
+    assert_eq!(prices().await, after);
+    let q = "select count(*) from refreshes where due_at < now() + interval '4 hours'";
+    assert_eq!(sqlx::query_scalar::<_, i64>(q).fetch_one(&pool).await.unwrap(), 2);
+    pool.close().await;
+    db.drop().await;
+}

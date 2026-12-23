@@ -9,7 +9,10 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use http::{HeaderName, HeaderValue};
 use sqlx::{PgPool, types::Json};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// An endpoint, as seen by clients and by providers.
@@ -123,6 +126,8 @@ pub struct Provider {
     pub models: Vec<String>,
     /// Only prices that are not in the built-in catalog.
     pub prices: HashMap<String, Arc<Price>>,
+    /// Models whose price beats the cost the provider reports.
+    pub price_first: HashSet<String>,
 }
 
 impl Provider {
@@ -145,6 +150,7 @@ impl Provider {
             forward_headers: vec![],
             models: vec![],
             prices: HashMap::new(),
+            price_first: HashSet::new(),
         }
     }
 }
@@ -279,6 +285,7 @@ struct ModelRow {
     model: String,
     listed: bool,
     price: Option<Json<Price>>,
+    custom_first: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -333,7 +340,8 @@ impl Snapshot {
                 .fetch_all(&mut *tx)
                 .await?;
         let models: Vec<ModelRow> = sqlx::query_as(
-            "select provider_id, model, listed, coalesce(custom_price, list_price) as price from provider_models order by model",
+            "select provider_id, model, listed, custom_first, coalesce(custom_price, list_price, catalog_price) as price
+             from provider_models order by model",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -394,10 +402,13 @@ impl Snapshot {
                     Err(e) => tracing::error!("skipping a key of provider {}: {e:#}", row.name),
                 }
             }
-            let (mut names, mut prices) = (Vec::new(), HashMap::new());
+            let (mut names, mut prices, mut price_first) = (Vec::new(), HashMap::new(), HashSet::new());
             for m in models.remove(&row.id).unwrap_or_default() {
                 if let Some(Json(p)) = m.price {
                     prices.insert(m.model.clone(), Arc::new(p));
+                }
+                if m.custom_first {
+                    price_first.insert(m.model.clone());
                 }
                 if m.listed {
                     names.push(m.model);
@@ -413,6 +424,7 @@ impl Snapshot {
                 forward_headers: row.forward_headers.iter().filter_map(|h| h.parse().ok()).collect(),
                 models: names,
                 prices,
+                price_first,
             });
             by_id.insert(p.id, p.clone());
             snap.by_name.entry(p.name.clone()).or_default().push(p.clone());

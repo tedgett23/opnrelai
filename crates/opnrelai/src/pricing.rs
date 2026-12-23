@@ -70,6 +70,16 @@ impl Price {
         (dollars_per_million * 1000.0).round() as i64
     }
 
+    pub fn long_above(self, above: u64) -> Box<LongPrice> {
+        Box::new(LongPrice { above, price: self })
+    }
+
+    /// Some lists use -1 for "it depends".
+    pub fn usable(self) -> Option<Self> {
+        let long = self.long.as_ref().is_none_or(|l| l.price.valid());
+        (self.valid() && long).then_some(self)
+    }
+
     pub fn valid(&self) -> bool {
         [Some(self.input), Some(self.output), self.cache_read, self.cache_write, self.cache_write_1h]
             .into_iter()

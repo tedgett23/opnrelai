@@ -92,7 +92,7 @@ export type Price = {
 	cache_write_1h?: number;
 	long?: Price & { above: number };
 };
-export type Model = { model: string; price: Price | null; custom: boolean };
+export type Model = { model: string; price: Price | null; source: 'custom' | 'provider' | 'list' | null; first: boolean };
 export type Target = { provider_id: string; model: string; tier: number; weight: number };
 export type Route = { id: string; org_id: string | null; name: string; targets: Target[] };
 export type Settings = { log_content: boolean; log_headers: boolean; show_keys: boolean; log_retention_days: number };

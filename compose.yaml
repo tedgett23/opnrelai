@@ -1,6 +1,7 @@
 # Start with: podman compose up -d   (or docker compose up -d), then open http://localhost:8080
 #
-# Optional settings go in a .env file next to this one: PORT, DB_PASSWORD, MASTER_KEY, SECURE_COOKIES.
+# Optional settings go in a .env file next to this one: PORT, DB_PASSWORD, MASTER_KEY, SECURE_COOKIES,
+# PRICE_LIST_URL.
 # Their names differ from the container's variables on purpose: podman-compose does not expand a
 # variable that refers to its own name.
 services:
@@ -36,6 +37,8 @@ services:
       OPNRELAI_MASTER_KEY: ${MASTER_KEY:-}
       # Set to true once the UI is served over HTTPS.
       OPNRELAI_SECURE_COOKIES: ${SECURE_COOKIES:-false}
+      # Optional. Where to get model prices each day, or "off".
+      OPNRELAI_PRICE_LIST_URL: ${PRICE_LIST_URL:-}
     ports:
       - "${PORT:-8080}:8080"
     volumes:

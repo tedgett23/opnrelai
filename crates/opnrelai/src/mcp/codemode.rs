@@ -409,6 +409,7 @@ impl Visit {
             ttft: None,
             attempts: vec![],
             price: None,
+            price_first: false,
             response: None,
             log_content: settings.log_content,
             request_bytes: request.len(),

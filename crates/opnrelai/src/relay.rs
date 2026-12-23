@@ -187,6 +187,7 @@ async fn relay(state: AppState, api: Api, req: Request) -> Result<Response, Rela
         ttft: None,
         attempts: vec![],
         price: None,
+        price_first: false,
         response: None,
         log_content: settings.log_content,
         request: settings.log_content.then(|| body.clone()),
@@ -371,6 +372,7 @@ impl Call<'_> {
                     Ok(reply) => {
                         self.state.health.succeeded(attempt);
                         entry.price = attempt.provider.price(&attempt.model);
+                        entry.price_first = attempt.provider.price_first.contains(&attempt.model);
                         return Ok(reply);
                     }
                     Err((_, Failure::Final(e))) => return Err(e),

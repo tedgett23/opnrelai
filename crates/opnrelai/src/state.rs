@@ -5,6 +5,7 @@ use crate::{
     limits::{self, Limits},
     logs::{self, Logs},
     mcp::{self, Mcp},
+    models,
     snapshot::{self, Snapshot},
 };
 use anyhow::{Context, Result};
@@ -86,6 +87,7 @@ impl AppState {
         tokio::spawn(poll(state.clone()));
         tokio::spawn(clean_up(state.clone()));
         tokio::spawn(mcp::catalog::run(state.clone()));
+        tokio::spawn(models::run(state.clone()));
         Ok(state)
     }
 

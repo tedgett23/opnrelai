@@ -6,7 +6,7 @@
 
 	let models = $state<Model[] | null>(null);
 	let q = $state(''), error = $state('');
-	type Form = { model: string; isNew: boolean; custom: boolean; input: number | null; output: number | null; cache_read: number | null; cache_write: number | null };
+	type Form = { model: string; isNew: boolean; custom: boolean; first: boolean; input: number | null; output: number | null; cache_read: number | null; cache_write: number | null };
 	let form = $state<Form | null>(null);
 
 	const LIMIT = 200;
@@ -25,13 +25,13 @@
 	function edit(m: Model | null) {
 		error = '';
 		const p = m?.price;
-		form = { model: m?.model ?? '', isNew: !m, custom: m?.custom ?? false, input: p?.input ?? null, output: p?.output ?? null, cache_read: p?.cache_read ?? null, cache_write: p?.cache_write ?? null };
+		form = { model: m?.model ?? '', isNew: !m, custom: m?.source === 'custom', first: m?.first ?? false, input: p?.input ?? null, output: p?.output ?? null, cache_read: p?.cache_read ?? null, cache_write: p?.cache_write ?? null };
 	}
 	async function save(price: Price | null) {
 		if (!form) return;
 		error = '';
 		try {
-			await api(`/providers/${provider.id}/models`, 'PUT', { model: form.model, price });
+			await api(`/providers/${provider.id}/models`, 'PUT', { model: form.model, price, first: form.first });
 			form = null;
 			await load();
 		} catch (e) {
@@ -59,6 +59,7 @@
 				</div>
 				<p class="hint">Without cache prices, cached tokens cost the same as input. Changes apply to new requests.</p>
 			</fieldset>
+			<label class="flex cursor-pointer items-start gap-3"><input class="mt-0.5" type="checkbox" bind:checked={form.first} /><span>Use this even when the provider reports a cost<span class="hint block">Some providers, such as OpenRouter, say what each request cost. That is normally used instead of your price.</span></span></label>
 			{#if error}<p class="text-danger" role="alert">{error}</p>{/if}
 			<div class="flex flex-wrap justify-end gap-2">
 				{#if form.custom}<button type="button" class="btn mr-auto" onclick={() => save(null)}>Use the standard price</button>{/if}
@@ -78,7 +79,7 @@
 					<tbody class="tabular-nums">
 						{#each found.slice(0, LIMIT) as m (m.model)}
 							<tr>
-								<td class="py-2 font-mono text-xs break-all">{m.model}{#if m.custom}<span class="ml-2 font-sans text-muted">Your price</span>{/if}</td>
+								<td class="py-2 font-mono text-xs break-all">{m.model}{#if m.source === 'custom'}<span class="ml-2 font-sans text-muted">Your price{m.first ? ', always used' : ''}</span>{:else if m.source === 'list'}<span class="ml-2 font-sans text-muted">Public price list</span>{/if}</td>
 								<td class="py-2 text-right">{usd(m.price?.input)}</td><td class="py-2 text-right">{usd(m.price?.output)}</td>
 								<td class="py-2 text-right"><button class="icon-btn" onclick={() => edit(m)} aria-label="Edit the price of {m.model}" title="Edit price"><Pencil size={14} /></button></td>
 							</tr>
@@ -86,7 +87,7 @@
 					</tbody>
 				</table>
 			</div>
-			<p class="hint">USD per million tokens.{#if found.length > LIMIT} Showing {LIMIT} of {found.length}. Search to narrow the list.{/if}</p>
+			<p class="hint">USD per million tokens. Models and prices are refreshed daily.{#if found.length > LIMIT} Showing {LIMIT} of {found.length}. Search to narrow the list.{/if}</p>
 		{:else if models}
 			<p class="py-8 text-center text-muted">{models.length ? 'No models match.' : 'This provider has not listed any models. You can still use them by name.'}</p>
 		{/if}

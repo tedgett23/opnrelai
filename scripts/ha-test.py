@@ -104,7 +104,7 @@ def main():
         threading.Thread(target=Server(("127.0.0.1", MOCK_PORT), Mock).serve_forever, daemon=True).start()
 
         def start(port):
-            env = {**os.environ, "OPNRELAI_LISTEN": f"127.0.0.1:{port}", "OPNRELAI_MASTER_KEY": "A" * 43 + "=",
+            env = {**os.environ, "OPNRELAI_LISTEN": f"127.0.0.1:{port}", "OPNRELAI_MASTER_KEY": "A" * 43 + "=", "OPNRELAI_PRICE_LIST_URL": "off",
                    "DATABASE_URL": f"postgres://postgres:t@127.0.0.1:{PG_PORT}/postgres"}
             nodes[port] = subprocess.Popen([BINARY], env=env, stdout=logs, stderr=logs)
 

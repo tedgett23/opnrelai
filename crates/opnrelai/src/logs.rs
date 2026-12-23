@@ -55,6 +55,8 @@ pub struct Entry {
     pub ttft: Option<Duration>,
     pub attempts: Vec<AttemptLog>,
     pub price: Option<Price>,
+    /// The price beats the cost the provider reports.
+    pub price_first: bool,
     /// The provider's response and the format it is in, which may differ from the client's.
     pub response: Option<(Api, Capture)>,
     pub log_content: bool,
@@ -200,7 +202,10 @@ fn digest(mut e: Entry) -> Row {
             });
         }
     }
-    let cost = usage.as_ref().and_then(|u| u.charged.map(dollars_to_nanos).or_else(|| Some(e.price.as_ref()?.cost(u))));
+    let cost = usage.as_ref().and_then(|u| {
+        let (charged, priced) = (u.charged.map(dollars_to_nanos), e.price.as_ref().map(|p| p.cost(u)));
+        if e.price_first { priced.or(charged) } else { charged.or(priced) }
+    });
     let request = e.request.take().map(|r| String::from_utf8_lossy(&r).into_owned());
     let preview = request.as_deref().and_then(|r| preview(e.api, r));
     // Postgres text cannot hold NUL. Valid JSON never contains one unescaped.

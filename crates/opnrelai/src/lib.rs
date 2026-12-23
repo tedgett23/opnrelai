@@ -9,6 +9,7 @@ pub mod keys;
 pub mod limits;
 pub mod logs;
 pub mod mcp;
+pub mod models;
 pub mod people;
 pub mod pricing;
 pub mod record;

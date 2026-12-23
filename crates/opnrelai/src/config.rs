@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 
+const PRICE_LIST: &str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: SocketAddr,
@@ -14,6 +16,8 @@ pub struct Config {
     /// How long an upstream may stay silent before we give up on it.
     pub upstream_idle_timeout: Duration,
     pub drain_timeout: Duration,
+    /// A public price list in LiteLLM's format, fetched daily. None leaves the built-in one.
+    pub price_list_url: Option<String>,
     /// This program, which runs code mode scripts in processes of their own.
     pub runner: PathBuf,
 }
@@ -33,6 +37,7 @@ impl Config {
             max_body_bytes: number("OPNRELAI_MAX_BODY_MB", 64)? as usize * 1024 * 1024,
             upstream_idle_timeout: Duration::from_secs(number("OPNRELAI_UPSTREAM_IDLE_SECS", 600)?),
             drain_timeout: Duration::from_secs(number("OPNRELAI_DRAIN_SECS", 30)?),
+            price_list_url: var("OPNRELAI_PRICE_LIST_URL").or_else(|| Some(PRICE_LIST.into())).filter(|u| u != "off"),
             // On Linux this still works after the file has been replaced by a newer version.
             runner: if cfg!(target_os = "linux") { "/proc/self/exe".into() } else { env::current_exe()? },
         })
