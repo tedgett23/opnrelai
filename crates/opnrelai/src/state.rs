@@ -166,6 +166,7 @@ async fn clean_up(state: AppState) {
         let old = "with a as (delete from limit_usage where window_start < now() - interval '62 days'),
             b as (delete from nodes where seen_at < now() - interval '1 hour'),
             c as (delete from mcp_logins where expires_at < now()),
+            e as (delete from sign_in_tries where ends_at < now()),
             d as (delete from mcp_sessions where used_at < now() - interval '1 day')
             delete from invites where expires_at < now()";
         if let Err(e) = sqlx::query(old).execute(&state.db).await {

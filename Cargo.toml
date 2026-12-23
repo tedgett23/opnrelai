@@ -14,3 +14,9 @@ strip = "symbols"
 
 [profile.dev]
 debug = "line-tables-only"
+
+# Password hashing is very slow without optimization, which tests would notice.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

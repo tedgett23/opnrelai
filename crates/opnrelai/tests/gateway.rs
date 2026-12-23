@@ -742,3 +742,66 @@ async fn old_records_are_cleaned_up() {
     done.await.expect("old records are still there");
     db.drop().await;
 }
+
+#[tokio::test]
+async fn passwords_cannot_be_guessed() {
+    let db = Db::new().await;
+    let mut a = db.node(KEY_A).await.unwrap();
+    a.setup().await;
+    let b = db.node(KEY_A).await.unwrap();
+    let login = async |n: &Node, email: &str, password: &str, cookie: &str| {
+        let req = n.http.post(format!("{}/api/login", n.url)).header("content-type", "application/json");
+        let req = req.header("cookie", cookie).body(json!({ "email": email, "password": password }).to_string());
+        req.send().await.unwrap()
+    };
+    let admin = "admin@example.com";
+    let res = login(&a, admin, "long enough", "").await;
+    let mut known = res.headers().get_all("set-cookie").iter().map(|c| c.to_str().unwrap().split(';').next().unwrap());
+    let known = known.next_back().unwrap().to_owned();
+    assert!(known.starts_with("opnrelai_browser="));
+
+    // A right password starts the count again.
+    for _ in 0..2 {
+        for _ in 0..9 {
+            assert_eq!(login(&a, admin, "wrong", "").await.status(), 400);
+        }
+        assert_eq!(login(&a, admin, "long enough", "").await.status(), 200);
+    }
+
+    // Many at once, on two nodes, get ten tries between them. Unknown accounts look the same.
+    for email in [admin, "nobody@example.com"] {
+        let all = (0..24).map(|i| login(if i % 2 == 0 { &a } else { &b }, email, "wrong", ""));
+        let all: Vec<u16> = futures_util::future::join_all(all).await.iter().map(|r| r.status().as_u16()).collect();
+        assert_eq!((all.iter().filter(|s| **s == 400).count(), all.iter().filter(|s| **s == 429).count()), (10, 14));
+    }
+    let res = login(&b, "ADMIN@example.com ", "long enough", "opnrelai_browser=made-up").await;
+    assert_eq!(res.status(), 429);
+    let wait: u32 = res.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((800..=900).contains(&wait), "{wait}");
+    assert!(res.text().await.unwrap().contains("Try again in 15 minutes"));
+
+    // The person's own browser still works, but has a limit too, and does not help with other accounts.
+    let (_, _) = a.person("eve@example.com", "", json!({})).await;
+    for _ in 0..10 {
+        assert_eq!(login(&a, "eve@example.com", "wrong", "").await.status(), 400);
+    }
+    assert_eq!(login(&a, "eve@example.com", "long enough", &known).await.status(), 429);
+    assert_eq!(login(&b, admin, "long enough", &known).await.status(), 200);
+    for _ in 0..10 {
+        assert_eq!(login(&a, admin, "wrong", &known).await.status(), 400);
+    }
+    assert_eq!(login(&a, admin, "long enough", &known).await.status(), 429);
+
+    // The wait ends.
+    let pool = sqlx::PgPool::connect(&db.url).await.unwrap();
+    sqlx::query("update sign_in_tries set ends_at = now()").execute(&pool).await.unwrap();
+    pool.close().await;
+    assert_eq!(login(&a, admin, "long enough", "").await.status(), 200);
+
+    // Changing a password asks for the current one, which cannot be guessed there either.
+    let change = json!({ "current": "wrong", "new": "long enough 2" });
+    for i in 0..11 {
+        assert_eq!(a.api("POST", "/password", change.clone()).await.0, if i < 10 { 400 } else { 429 });
+    }
+    db.drop().await;
+}

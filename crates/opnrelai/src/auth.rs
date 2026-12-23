@@ -10,8 +10,9 @@ use axum::{
     Json,
     extract::{Request, State},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{AppendHeaders, IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +21,10 @@ use uuid::Uuid;
 
 const COOKIE: &str = "opnrelai_session";
 const SESSION_DAYS: i32 = 14;
+/// Marks a browser that someone has signed in from before.
+const BROWSER: &str = "opnrelai_browser";
+const MAX_TRIES: i32 = 10;
+const TRIES_MINUTES: i32 = 15;
 
 #[derive(Serialize, sqlx::FromRow, Clone)]
 pub struct User {
@@ -82,8 +87,57 @@ pub async fn new_session(state: &AppState, user: Uuid, days: i32) -> Result<(hea
 }
 
 pub async fn sign_in(state: &AppState, user: User) -> Result<Response, ApiError> {
-    let cookie = new_session(state, user.id, SESSION_DAYS).await?;
-    Ok(([cookie], Json(json!({ "user": user }))).into_response())
+    let session = new_session(state, user.id, SESSION_DAYS).await?;
+    let mark = [user.id.as_bytes(), crypto::random::<16>().as_slice()].concat();
+    let mark = URL_SAFE_NO_PAD.encode(state.vault.seal(&mark, BROWSER.as_bytes()));
+    let browser = cookie(state, BROWSER, &mark, 365 * 86400, true);
+    Ok((AppendHeaders([session, browser]), Json(json!({ "user": user }))).into_response())
+}
+
+/// What wrong passwords are counted under. A browser this person has used before counts on its own,
+/// so that someone guessing elsewhere cannot lock them out.
+fn tries_key(state: &AppState, headers: &HeaderMap, user: Option<Uuid>, email: &str) -> [u8; 32] {
+    let known = || {
+        let sealed = URL_SAFE_NO_PAD.decode(read_cookie(headers, BROWSER)?).ok()?;
+        let mark = state.vault.unseal(&sealed, BROWSER.as_bytes()).ok()?;
+        mark.starts_with(user?.as_bytes()).then(|| format!("browser {}", hex::encode(mark)))
+    };
+    let name = known().unwrap_or_else(|| match user {
+        Some(id) => format!("user {id}"),
+        // Counted too, or the answer would tell which accounts exist.
+        None => format!("email {}", email.trim().to_lowercase()),
+    });
+    crypto::token_hash(&name)
+}
+
+/// Checks a password unless there were too many wrong ones. Each try is counted before it is
+/// checked, so that sending many at once does not help.
+async fn try_password(
+    state: &AppState,
+    key: [u8; 32],
+    password: String,
+    hash: Option<String>,
+) -> Result<bool, ApiError> {
+    let (tries, wait): (i32, i64) = sqlx::query_as(
+        "insert into sign_in_tries as t (key, ends_at) values ($1, now() + make_interval(mins => $2))
+         on conflict (key) do update set
+            tries = case when t.ends_at <= now() then 1 else least(t.tries, $3) + 1 end,
+            ends_at = case when t.ends_at <= now() then excluded.ends_at else t.ends_at end
+         returning tries, ceil(extract(epoch from ends_at - now()))::bigint",
+    )
+    .bind(key.as_slice())
+    .bind(TRIES_MINUTES)
+    .bind(MAX_TRIES)
+    .fetch_one(&state.db)
+    .await?;
+    if tries > MAX_TRIES {
+        return Err(ApiError::TooManyTries(wait.max(1)));
+    }
+    let right = password.len() <= 4000 && crypto::verify_password(password, hash).await?;
+    if right {
+        sqlx::query("delete from sign_in_tries where key = $1").bind(key.as_slice()).execute(&state.db).await?;
+    }
+    Ok(right)
 }
 
 /// Tells the UI whether to show setup, login or the app.
@@ -189,7 +243,11 @@ pub struct Login {
     password: String,
 }
 
-pub async fn login(State(state): State<AppState>, Json(req): Json<Login>) -> Result<Response, ApiError> {
+pub async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<Login>,
+) -> Result<Response, ApiError> {
     #[derive(sqlx::FromRow)]
     struct Row {
         #[sqlx(flatten)]
@@ -203,8 +261,8 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<Login>) -> Res
     .fetch_optional(&state.db)
     .await?;
     let (user, hash) = row.map_or((None, None), |r| (Some(r.user), r.password_hash));
-    if req.password.len() <= 4000
-        && crypto::verify_password(req.password, hash).await?
+    let key = tries_key(&state, &headers, user.as_ref().map(|u| u.id), &req.email);
+    if try_password(&state, key, req.password, hash).await?
         && let Some(user) = user
     {
         return sign_in(&state, user).await;
@@ -236,7 +294,8 @@ pub async fn change_password(
     check_password(&req.new)?;
     let hash: Option<String> =
         sqlx::query_scalar("select password_hash from users where id = $1").bind(user.id).fetch_one(&state.db).await?;
-    if !crypto::verify_password(req.current, hash).await? {
+    let key = crypto::token_hash(&format!("change {}", user.id));
+    if !try_password(&state, key, req.current, hash).await? {
         return Err(ApiError::Invalid("Your current password is wrong".into()));
     }
     let new = crypto::hash_password(req.new).await?;

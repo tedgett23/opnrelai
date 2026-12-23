@@ -125,6 +125,11 @@ These are the program's own variables. With compose, put `PORT`, `DB_PASSWORD`, 
 
 Run any number of nodes against the same Postgres with the **same `OPNRELAI_MASTER_KEY`**, behind any load balancer that checks `/healthz`. Changes reach every node through Postgres notifications. If Postgres goes down, running nodes keep relaying with the configuration they have; signing in and making changes wait until it returns. Starting a node needs Postgres.
 
+## Putting it on the internet
+
+- Put it behind a reverse proxy with HTTPS and set `SECURE_COOKIES=true`.
+- After 10 wrong passwords for an account, new tries are refused for up to 15 minutes. Browsers the person has signed in from before are counted on their own, so someone guessing cannot lock them out there. Single sign-on is not affected.
+
 ## Backups and upgrades
 
 A backup is the database and the master key. Without the key, provider keys and other saved secrets cannot be read. Unless you set `MASTER_KEY` yourself, it is in the data volume:

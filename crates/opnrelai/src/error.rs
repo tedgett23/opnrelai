@@ -18,8 +18,18 @@ pub enum ApiError {
     NotFound,
     #[error("{0}")]
     Conflict(String),
+    /// Seconds until another password may be tried.
+    #[error("Too many wrong passwords. Try again in {}", minutes(*.0))]
+    TooManyTries(i64),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+fn minutes(seconds: i64) -> String {
+    match (seconds + 59) / 60 {
+        ..=1 => "a minute".into(),
+        n => format!("{n} minutes"),
+    }
 }
 
 impl From<sqlx::Error> for ApiError {
@@ -45,12 +55,17 @@ impl IntoResponse for ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::TooManyTries(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal(ref e) => {
                 tracing::error!("admin request failed: {e:#}");
                 let body = Json(json!({ "error": "Something went wrong. The server log has details." }));
                 return (StatusCode::INTERNAL_SERVER_ERROR, body).into_response();
             }
         };
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        let mut res = (status, Json(json!({ "error": self.to_string() }))).into_response();
+        if let Self::TooManyTries(seconds) = self {
+            res.headers_mut().insert(http::header::RETRY_AFTER, seconds.into());
+        }
+        res
     }
 }
