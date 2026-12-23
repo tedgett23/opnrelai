@@ -1,8 +1,10 @@
 //! What models providers have and what they cost, refreshed every day.
-use crate::{pricing::Price, providers::Kind, state::AppState, translate::error_message};
+use crate::{
+    admin::saved, pricing::Price, providers::Kind, snapshot::Provider, state::AppState, translate::error_message,
+};
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
-use serde::{Deserializer, de};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, types::Json};
 use std::{collections::HashMap, fmt, time::Duration};
@@ -292,6 +294,59 @@ struct Found {
     name: String,
     price: Option<Price>,
     context: Option<i64>,
+    /// What it was given, if it runs right now.
+    loaded: Option<i64>,
+    thinking: Option<Thinking>,
+}
+
+/// How much a model can be told to think.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Thinking {
+    /// Weakest first. Models that only know on and off have `none` and `on`.
+    pub levels: Vec<String>,
+    /// What it does if it is told nothing.
+    pub default: String,
+}
+
+const LEVELS: [&str; 8] = ["none", "on", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+impl Thinking {
+    fn new<'a>(levels: impl IntoIterator<Item = &'a str>, default: &str) -> Option<Self> {
+        let has: Vec<&str> = levels.into_iter().collect();
+        let levels: Vec<String> = LEVELS.iter().filter(|l| has.contains(l)).map(|l| (*l).to_owned()).collect();
+        // Without a choice, or a place to start from, there is nothing to offer.
+        let usable = levels.len() > 1 && levels.iter().any(|l| l == default);
+        usable.then(|| Self { levels, default: default.into() })
+    }
+
+    /// From OpenRouter's list, or one like it.
+    fn listed(m: &Value) -> Option<Self> {
+        let r = &m["reasoning"];
+        let default = if r["default_enabled"] == false { "none" } else { r["default_effort"].as_str().unwrap_or("on") };
+        match r["supported_efforts"].as_array() {
+            Some(levels) => Self::new(levels.iter().filter_map(Value::as_str), default),
+            None if r["mandatory"] == false && r["default_enabled"] == true => Self::new(["none", "on"], "on"),
+            None => None,
+        }
+    }
+
+    fn of_ollama(about: &Value) -> Option<Self> {
+        let t = &about["thinking"];
+        let values = t["values"].as_array()?;
+        let level = |v: &'_ Value| match v {
+            Value::Bool(false) => Some("none".to_owned()),
+            Value::String(s) if s == "off" => Some("none".to_owned()),
+            v => v.as_str().map(str::to_owned),
+        };
+        if t["default"] == true {
+            return Self::new(
+                values.iter().any(|v| level(v).as_deref() == Some("none")).then_some(["none", "on"])?,
+                "on",
+            );
+        }
+        let levels: Vec<String> = values.iter().filter_map(level).collect();
+        Self::new(levels.iter().map(String::as_str), &level(&t["default"])?)
+    }
 }
 
 /// Asks the provider which models it has.
@@ -334,7 +389,13 @@ async fn ask(state: &AppState, id: Uuid, kind: Kind, base: &str) -> Result<Vec<F
     for m in list {
         let name = m["id"].as_str().context(unknown)?;
         let name = if kind == Kind::Gemini { name.trim_start_matches("models/") } else { name };
-        found.push(Found { name: name.into(), price: own_price(kind, m), context: context(m) });
+        found.push(Found {
+            name: name.into(),
+            price: own_price(kind, m),
+            context: context(m),
+            loaded: None,
+            thinking: Thinking::listed(m),
+        });
     }
     if kind == Kind::Ollama {
         let root = base.trim_end_matches("/v1");
@@ -346,7 +407,10 @@ async fn ask(state: &AppState, id: Uuid, kind: Kind, base: &str) -> Result<Vec<F
             .collect();
         let about: Vec<_> = futures_util::stream::iter(asks).buffered(8).collect().await;
         for (m, about) in found.iter_mut().zip(about) {
-            m.context = ollama_context(&m.name, &loaded, &about.unwrap_or_default());
+            let about = about.unwrap_or_default();
+            m.context = ollama_context(&about);
+            m.loaded = given(&loaded, &m.name);
+            m.thinking = Thinking::of_ollama(&about);
         }
     }
     Ok(found)
@@ -357,16 +421,41 @@ async fn answer(req: reqwest::RequestBuilder) -> Option<Value> {
     serde_json::from_slice(&body(res, 16).await.ok()?).ok()
 }
 
-/// What a loaded model was given, or its own setting, or else the most it can take.
-fn ollama_context(name: &str, loaded: &Value, about: &Value) -> Option<i64> {
+/// How much Ollama lets a running model read. It decides that when it loads the model.
+fn given(loaded: &Value, name: &str) -> Option<i64> {
     let running = loaded["models"].as_array().into_iter().flatten().find(|m| m["name"] == name);
+    running?["context_length"].as_i64().filter(|n| *n > 0)
+}
+
+/// Remembers how much a model on Ollama can really read, just after it was used. True if that is news.
+pub async fn learn_context(state: &AppState, provider: &Provider, model: &str) -> Result<bool> {
+    let mut req = state.http.get(format!("{}/api/ps", provider.base_url.trim_end_matches("/v1")));
+    if let Some(key) = provider.keys.first() {
+        let (name, value) = provider.kind.credential("", key.secret.as_bytes())?;
+        req = req.header(name, value);
+    }
+    let loaded = answer(req.timeout(Duration::from_secs(3))).await.unwrap_or_default();
+    let Some(size) = given(&loaded, model).filter(|n| provider.contexts.get(model) != Some(n)) else {
+        return Ok(false);
+    };
+    sqlx::query("update provider_models set loaded_context = $3 where provider_id = $1 and model = $2")
+        .bind(provider.id)
+        .bind(model)
+        .bind(size)
+        .execute(&state.db)
+        .await?;
+    saved(state).await;
+    Ok(true)
+}
+
+/// A model's own setting, or else the most it can take.
+fn ollama_context(about: &Value) -> Option<i64> {
     let set = || {
         let lines = about["parameters"].as_str()?.lines();
         lines.filter_map(|l| l.trim().strip_prefix("num_ctx")?.trim().parse().ok()).next()
     };
     let most = || about["model_info"].as_object()?.iter().find(|(k, _)| k.ends_with(".context_length"))?.1.as_i64();
-    let size = running.and_then(|m| m["context_length"].as_i64()).or_else(set).or_else(most);
-    size.filter(|n| *n > 0)
+    set().or_else(most).filter(|n| *n > 0)
 }
 
 /// Replaces the stored model list with the provider's own. Errors are worded for the UI.
@@ -381,13 +470,16 @@ pub async fn sync(state: &AppState, id: Uuid, automatic: bool) -> Result<()> {
     let found = if named.is_empty() {
         ask(state, id, kind, &base).await?
     } else {
-        named.into_iter().map(|name| Found { name, price: None, context: None }).collect()
+        named.into_iter().map(|name| Found { name, price: None, context: None, loaded: None, thinking: None }).collect()
     };
     let (mut models, mut prices, mut contexts) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut loaded, mut thinking) = (Vec::new(), Vec::new());
     for m in found {
         models.push(m.name);
         prices.push(m.price.map(Json));
         contexts.push(m.context);
+        loaded.push(m.loaded);
+        thinking.push(m.thinking.map(Json));
     }
     let mut tx = state.db.begin().await?;
     if automatic && models.is_empty() {
@@ -409,15 +501,19 @@ pub async fn sync(state: &AppState, id: Uuid, automatic: bool) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "insert into provider_models (provider_id, model, list_price, context)
-         select distinct on (m) $1, m, p, c from unnest($2::text[], $3::jsonb[], $4::bigint[]) as t (m, p, c)
+        "insert into provider_models as old (provider_id, model, list_price, context, loaded_context, thinking)
+         select distinct on (m) $1, m, p, c, l, t
+         from unnest($2::text[], $3::jsonb[], $4::bigint[], $5::bigint[], $6::jsonb[]) as t (m, p, c, l, t)
          on conflict (provider_id, model)
-         do update set listed = true, list_price = excluded.list_price, context = excluded.context",
+         do update set listed = true, list_price = excluded.list_price, context = excluded.context,
+            thinking = excluded.thinking, loaded_context = coalesce(excluded.loaded_context, old.loaded_context)",
     )
     .bind(id)
     .bind(&models)
     .bind(&prices)
     .bind(&contexts)
+    .bind(&loaded)
+    .bind(&thinking)
     .execute(&mut *tx)
     .await?;
     apply_list(&mut tx, id, kind, &base).await?;
@@ -508,9 +604,35 @@ mod tests {
         let loaded = json!({ "models": [{ "name": "a", "context_length": 4096 }] });
         let about =
             json!({ "parameters": "top_k   20\nnum_ctx   8192", "model_info": { "qwen.context_length": 262144 } });
-        assert_eq!(ollama_context("a", &loaded, &about), Some(4096));
-        assert_eq!(ollama_context("b", &loaded, &about), Some(8192));
-        assert_eq!(ollama_context("b", &loaded, &json!({ "model_info": about["model_info"] })), Some(262_144));
-        assert_eq!(ollama_context("b", &Value::Null, &Value::Null), None);
+        assert_eq!((given(&loaded, "a"), given(&loaded, "b"), given(&Value::Null, "a")), (Some(4096), None, None));
+        assert_eq!(ollama_context(&about), Some(8192));
+        assert_eq!(ollama_context(&json!({ "model_info": about["model_info"] })), Some(262_144));
+        assert_eq!(ollama_context(&Value::Null), None);
+    }
+
+    #[test]
+    fn finds_how_much_models_can_think() {
+        let show =
+            |t: Option<Thinking>| t.map(|t| format!("{} ({})", t.levels.join(" "), t.default)).unwrap_or_default();
+        let ollama = |values: Value, default: Value| {
+            show(Thinking::of_ollama(&json!({ "thinking": { "values": values, "default": default } })))
+        };
+        assert_eq!(ollama(json!([false, "off", "xhigh", "low", "high"]), json!("high")), "none low high xhigh (high)");
+        assert_eq!(ollama(json!([false, true, "medium"]), json!(true)), "none on (on)");
+        assert_eq!(ollama(json!([true]), json!(true)), "");
+        assert_eq!(ollama(json!(["high"]), json!("high")), "");
+        assert_eq!(show(Thinking::of_ollama(&json!({ "capabilities": ["thinking"] }))), "");
+        let listed = |r: Value| show(Thinking::listed(&json!({ "reasoning": r })));
+        assert_eq!(
+            listed(
+                json!({ "mandatory": true, "supported_efforts": ["max", "high", "new", "low"], "default_effort": "max" })
+            ),
+            "low high max (max)"
+        );
+        let off = json!({ "mandatory": false, "default_enabled": false, "supported_efforts": ["high", "none"], "default_effort": "high" });
+        assert_eq!(listed(off), "none high (none)");
+        assert_eq!(listed(json!({ "mandatory": false, "default_enabled": true })), "none on (on)");
+        assert_eq!(listed(json!({ "mandatory": false })), "", "nobody says what it does by itself");
+        assert_eq!(listed(Value::Null), "");
     }
 }

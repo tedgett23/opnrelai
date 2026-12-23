@@ -57,7 +57,8 @@ Everyone in an organization can chat at `/chat`, without a key, with the models 
 - **History** is private: nobody else can open it in OpnRelAI, administrators included. It is stored unencrypted in Postgres until it is deleted.
 - **Temporary chats** are not stored. If saving content is on, their messages are still in the request logs, like those of any other request.
 - **Long chats** are compacted at 80% of what the model can read, or when you choose to by clicking the context: the model summarizes the older messages, and gets the summary in place of them from then on. You can still read them. It costs one request, and works with any model.
-- **Context** is shown as a share when the provider or LiteLLM's list says how much a model can read, and as a number of tokens otherwise.
+- **Context** is shown as a share when the provider or LiteLLM's list says how much a model can read, and as a number of tokens otherwise. Ollama decides this when it loads a model, so the real number is known after the first reply.
+- **Thinking** can be set to a level, or switched on and off, if the provider says what the model can do. Ollama and OpenRouter do. It is not offered for other models.
 
 ### Logs and costs
 

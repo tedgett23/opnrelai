@@ -175,11 +175,13 @@ export type Connection = {
 	code_mode: boolean;
 	tools: { name: string; title: string | null; description: string }[];
 };
-export type ChatModel = { id: string; name: string; /** Null for a route. */ provider: string | null; /** Tokens it can read, if known. */ context: number | null };
+export type ChatModel = { id: string; name: string; /** Null for a route. */ provider: string | null; /** Tokens it can read, if known. */ context: number | null; thinking: Thinking | null };
+/** How much a model can be told to think, weakest first, and what it does by itself. Only `none` and `on` for a switch. */
+export type Thinking = { levels: string[]; default: string };
 export type ChatServer = { name: string; tools: number; personal: boolean; connected: boolean };
 /** `logged` is whether the org keeps prompts and responses in its logs. */
 export type ChatOptions = { models: ChatModel[]; servers: ChatServer[]; logged: boolean };
-export type ChatRef = { id: string; title: string; model: string; servers: string[]; allowed: string[]; cost_nanos: number | null; busy: boolean; updated_at: string };
+export type ChatRef = { id: string; title: string; model: string; effort: string | null; servers: string[]; allowed: string[]; cost_nanos: number | null; busy: boolean; updated_at: string };
 export type ToolCall = { id: string; name: string; arguments: string; title?: string; server?: string | null };
 /** `data` is the text itself, or a data URL. */
 export type ChatFile = { name: string; kind: 'image' | 'pdf' | 'text'; data: string };
@@ -213,6 +215,7 @@ export type ChatEvent =
 	| { type: 'message'; message: ChatMessage }
 	| { type: 'text' | 'thinking'; text: string }
 	| { type: 'calling' | 'compacting' }
+	| { type: 'context'; model: string; context: number | null }
 	| { type: 'error'; message: string }
 	| { type: 'done' };
 export type Top = { name: string; requests: number; tokens: number; cost_nanos: number };

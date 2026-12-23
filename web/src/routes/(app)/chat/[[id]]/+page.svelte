@@ -12,6 +12,7 @@
 	import Files from './Files.svelte';
 	import History from './History.svelte';
 	import ModelPicker from './ModelPicker.svelte';
+	import ThinkingPicker from './ThinkingPicker.svelte';
 	import ToolPicker from './ToolPicker.svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
@@ -30,7 +31,7 @@
 
 	let options = $state<ChatOptions | null>(null), problem = $state('');
 	let id = $state<string | null>(null), messages = $state<ChatMessage[]>([]), cost = $state<number | null>(null);
-	let model = $state(''), servers = $state<string[]>([]), allowed = $state<string[]>([]);
+	let model = $state(''), effort = $state<string | null>(null), servers = $state<string[]>([]), allowed = $state<string[]>([]);
 	let temporary = $state(false), busy = $state(false), notice = $state('');
 	/** The reply so far. */
 	let live = $state({ text: '', thinking: '', calling: false, compacting: false });
@@ -88,12 +89,13 @@
 		editing = null;
 		answers = {};
 		allowed = [];
+		effort = null;
 		servers = read(SERVERS);
 		if (options) model = usual();
 		box?.focus();
 	}
 	function open(chat: Chat) {
-		({ id, model, servers, allowed } = chat);
+		({ id, model, effort, servers, allowed } = chat);
 		show(chat);
 		stuck = true;
 		tick().then(() => toEnd());
@@ -129,6 +131,13 @@
 		temporary = temp;
 	}
 
+	function pick(m: string) {
+		model = m;
+		// Another model may not have this level.
+		if (effort && !known?.thinking?.levels.includes(effort)) effort = null;
+		box.focus();
+	}
+
 	// ---- Asking ----
 	async function ask(what: { text?: string; files?: ChatFile[]; keep?: number; answers?: Record<string, boolean>; compact?: boolean }) {
 		if (busy || !model) return;
@@ -141,7 +150,7 @@
 		let accepted = false;
 		const chosen = servers.filter((s) => usable.includes(s));
 		try {
-			const events = await chatReply({ chat: id, temporary, messages: temporary ? before : [], model, servers: chosen, allowed, today, ...what }, mine.signal);
+			const events = await chatReply({ chat: id, temporary, messages: temporary ? before : [], model, effort, servers: chosen, allowed, today, ...what }, mine.signal);
 			accepted = true;
 			recent = [model, ...recent.filter((r) => r !== model)].slice(0, 5);
 			localStorage.setItem(MODELS, JSON.stringify(recent));
@@ -170,7 +179,10 @@
 				else if (e.type === 'thinking') thinking += e.text;
 				else if (e.type === 'calling') live.calling = true;
 				else if (e.type === 'compacting') live.compacting = true;
-				else if (e.type === 'error') notice = e.message;
+				else if (e.type === 'context') {
+					const m = options?.models.find((m) => m.id === e.model);
+					if (m) m.context = e.context;
+				} else if (e.type === 'error') notice = e.message;
 				else if (e.type === 'done') over = true;
 				else if (e.type === 'chat') {
 					id = e.id;
@@ -334,7 +346,7 @@
 	>
 		{#if dragging}<div class="pointer-events-none absolute inset-2 z-10 grid place-items-center rounded-2xl border-2 border-dashed border-accent bg-tint/90 font-medium text-accent">Drop files to attach them</div>{/if}
 		<header class="flex items-center gap-1 border-b border-line px-2 py-2 md:px-4">
-			{#if options}<ModelPicker models={options.models} {recent} bind:open={choosing} value={model} onpick={(m) => ((model = m), box.focus())} />{/if}
+			{#if options}<ModelPicker models={options.models} {recent} bind:open={choosing} value={model} onpick={pick} />{/if}
 			<div class="ml-auto flex shrink-0 items-center gap-1">
 				{#if used}
 					<button class={['flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs hover:bg-page', full !== null && full >= 80 ? 'text-warn' : 'text-muted']} title={contextHint} aria-label={contextHint} onclick={() => (showContext = true)}>
@@ -421,6 +433,7 @@
 					<div class="flex min-w-0 items-center gap-1">
 						<input bind:this={chooser} type="file" multiple hidden onchange={(e) => { attach(e.currentTarget.files ?? []); e.currentTarget.value = ''; }} />
 						<button type="button" class="icon-btn" aria-label="Attach files" title="Attach pictures, PDFs or text files" onclick={() => chooser.click()}><Paperclip size={17} /></button>
+						{#if known?.thinking}<ThinkingPicker thinking={known.thinking} bind:effort />{/if}
 						{#if options?.servers.length}<ToolPicker servers={options.servers} bind:chosen={servers} onchange={() => localStorage.setItem(SERVERS, JSON.stringify(servers))} />{/if}
 					</div>
 					{#if busy}<button type="button" class="btn btn-primary rounded-full p-2!" aria-label="Stop" title="Stop" onclick={stop}><Square size={15} fill="currentColor" /></button>

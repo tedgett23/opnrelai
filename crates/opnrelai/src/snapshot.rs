@@ -3,6 +3,7 @@ use crate::{
     crypto::Vault,
     limits::{Limit, LimitRow, Metric},
     mcp::{Server, ServerRow, ToolRow},
+    models::Thinking,
     pricing::{self, Price},
     providers::Kind,
 };
@@ -81,6 +82,8 @@ pub struct Provider {
     pub price_first: HashSet<String>,
     /// How many tokens models can read, where that is known.
     pub contexts: HashMap<String, i64>,
+    /// How much models can be told to think, where that is known.
+    pub thinking: HashMap<String, Thinking>,
 }
 
 impl Provider {
@@ -105,6 +108,7 @@ impl Provider {
             prices: HashMap::new(),
             price_first: HashSet::new(),
             contexts: HashMap::new(),
+            thinking: HashMap::new(),
         }
     }
 }
@@ -287,6 +291,7 @@ struct ModelRow {
     price: Option<Json<Price>>,
     custom_first: bool,
     context: Option<i64>,
+    thinking: Option<Json<Thinking>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -342,7 +347,7 @@ impl Snapshot {
                 .await?;
         let models: Vec<ModelRow> = sqlx::query_as(
             "select provider_id, model, listed, custom_first, coalesce(custom_price, list_price, catalog_price) as price,
-                coalesce(context, catalog_context) as context
+                coalesce(loaded_context, context, catalog_context) as context, thinking
              from provider_models order by model",
         )
         .fetch_all(&mut *tx)
@@ -408,7 +413,7 @@ impl Snapshot {
                 }
             }
             let (mut names, mut prices) = (Vec::new(), HashMap::new());
-            let (mut price_first, mut contexts) = (HashSet::new(), HashMap::new());
+            let (mut price_first, mut contexts, mut thinking) = (HashSet::new(), HashMap::new(), HashMap::new());
             for m in models.remove(&row.id).unwrap_or_default() {
                 if let Some(Json(p)) = m.price {
                     prices.insert(m.model.clone(), Arc::new(p));
@@ -417,6 +422,7 @@ impl Snapshot {
                     price_first.insert(m.model.clone());
                 }
                 contexts.extend(m.context.map(|c| (m.model.clone(), c)));
+                thinking.extend(m.thinking.map(|t| (m.model.clone(), t.0)));
                 if m.listed {
                     names.push(m.model);
                 }
@@ -433,6 +439,7 @@ impl Snapshot {
                 prices,
                 price_first,
                 contexts,
+                thinking,
             });
             by_id.insert(p.id, p.clone());
             snap.by_name.entry(p.name.clone()).or_default().push(p.clone());

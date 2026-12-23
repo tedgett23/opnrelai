@@ -11,6 +11,7 @@ use crate::{
         self, Auth, Object, SEPARATOR,
         serve::{Running, Visit},
     },
+    models::{Thinking, learn_context},
     providers::Kind,
     relay,
     snapshot::{Api, Snapshot, VirtualKey},
@@ -111,18 +112,29 @@ fn context_of(snap: &Snapshot, key: &VirtualKey, model: &str) -> Option<i64> {
     sizes?.into_iter().min()
 }
 
+/// How much a model can be told to think. All of a route's targets have to agree.
+fn thinking_of(snap: &Snapshot, key: &VirtualKey, model: &str) -> Option<Thinking> {
+    let route = snap.resolve(key.org_id, &key.access, model).ok()?;
+    let mut all = route.tiers.iter().flatten().map(|t| t.provider.thinking.get(&t.model));
+    let first = all.next()??;
+    all.all(|t| t == Some(first)).then(|| first.clone())
+}
+
 async fn options(State(state): State<AppState>, m: Member) -> Result<Json<Value>> {
     check_member(&m)?;
     let snap = state.snapshot.load_full();
     let key = Arc::new(key_for(&snap, &m));
     let (routes, models) = snap.models_for(m.org, &key.access);
     let context = |id: &str| context_of(&snap, &key, id);
-    let mut all: Vec<Value> =
-        routes.into_iter().map(|r| json!({ "id": r, "name": r, "provider": null, "context": context(r) })).collect();
+    let thinking = |id: &str| thinking_of(&snap, &key, id);
+    let mut all: Vec<Value> = routes
+        .into_iter()
+        .map(|r| json!({ "id": r, "name": r, "provider": null, "context": context(r), "thinking": thinking(r) }))
+        .collect();
     all.extend(models.into_iter().filter(|(_, m)| can_chat(m)).map(|(p, m)| {
         let id = format!("{p}/{m}");
-        let context = context(&id);
-        json!({ "id": id, "name": m, "provider": p, "context": context })
+        let (context, thinking) = (context(&id), thinking(&id));
+        json!({ "id": id, "name": m, "provider": p, "context": context, "thinking": thinking })
     }));
 
     let tokens: HashMap<Uuid, bool> =
@@ -155,6 +167,7 @@ struct ChatView {
     id: Uuid,
     title: String,
     model: String,
+    effort: Option<String>,
     servers: Vec<String>,
     allowed: Vec<String>,
     cost_nanos: Option<i64>,
@@ -167,7 +180,7 @@ struct ChatView {
 macro_rules! select_chats {
     ($rest:literal) => {
         concat!(
-            "select id, title, model, servers, allowed, cost_nanos, coalesce(busy_until > now(), false) as busy, updated_at
+            "select id, title, model, effort, servers, allowed, cost_nanos, coalesce(busy_until > now(), false) as busy, updated_at
              from chats where user_id = $1 and org_id = $2 ",
             $rest
         )
@@ -304,6 +317,8 @@ struct Ask {
     #[serde(default)]
     compact: bool,
     model: String,
+    /// How much to think, if not as much as the model does by itself.
+    effort: Option<String>,
     #[serde(default)]
     servers: Vec<String>,
     /// Tools that may run without asking first.
@@ -366,6 +381,9 @@ async fn reply(State(state): State<AppState>, m: Member, Json(req): Json<Ask>) -
     if req.model.is_empty() || req.model.len() > 500 {
         return Err(ApiError::Invalid("Choose a model".into()));
     }
+    if req.effort.as_ref().is_some_and(|e| e.len() > 20 || e.contains('\0')) {
+        return Err(ApiError::Invalid("That is not a way to think".into()));
+    }
     if req.servers.len() > 1000 || req.allowed.len() > 1000 {
         return Err(ApiError::Invalid("That list is too long".into()));
     }
@@ -376,6 +394,7 @@ async fn reply(State(state): State<AppState>, m: Member, Json(req): Json<Ask>) -
         member: m,
         chat: None,
         model: req.model,
+        effort: req.effort,
         servers: req.servers,
         allowed: req.allowed,
         today: req.today.chars().filter(|c| !c.is_control()).take(60).collect(),
@@ -447,6 +466,7 @@ struct Run {
     /// None for a temporary chat.
     chat: Option<Uuid>,
     model: String,
+    effort: Option<String>,
     servers: Vec<String>,
     allowed: Vec<String>,
     today: String,
@@ -489,8 +509,8 @@ impl Run {
             let title = title_from(title.ok_or_else(|| ApiError::Invalid("Write a message first".into()))?);
             let id = Uuid::now_v7();
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "insert into chats (id, user_id, org_id, title, model, servers, allowed, busy_until)
-                 values ($1, $2, $3, $4, $5, $6, $7, now() + interval '{BUSY}')"
+                "insert into chats (id, user_id, org_id, title, model, servers, allowed, effort, busy_until)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, now() + interval '{BUSY}')"
             )))
             .bind(id)
             .bind(user)
@@ -499,6 +519,7 @@ impl Run {
             .bind(&self.model)
             .bind(&self.servers)
             .bind(&self.allowed)
+            .bind(&self.effort)
             .execute(&self.state.db)
             .await?;
             self.chat = Some(id);
@@ -507,7 +528,7 @@ impl Run {
             return Ok(id);
         };
         let taken = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update chats set busy_until = now() + interval '{BUSY}', updated_at = now(), model = $4, servers = $5, allowed = $6
+            "update chats set busy_until = now() + interval '{BUSY}', updated_at = now(), model = $4, servers = $5, allowed = $6, effort = $7
              where user_id = $1 and org_id = $2 and id = $3 and (busy_until is null or busy_until <= now())"
         )))
         .bind(user)
@@ -516,6 +537,7 @@ impl Run {
         .bind(&self.model)
         .bind(&self.servers)
         .bind(&self.allowed)
+.bind(&self.effort)
         .execute(&self.state.db)
         .await?;
         if taken.rows_affected() == 0 {
@@ -723,11 +745,28 @@ impl Run {
             let message = self.ask_model(&snap, &key, &visit, &offers).await?;
             let over = message["tool_calls"].is_null() || !message["error"].is_null() || message["stopped"] == true;
             self.push(message).await?;
+            self.learn_context(&snap, &key).await;
             if over {
                 return Ok(());
             }
         }
         Ok(())
+    }
+
+    /// Ollama only says how much a model can read while it runs.
+    async fn learn_context(&self, snap: &Snapshot, key: &VirtualKey) {
+        let Ok(route) = snap.resolve(key.org_id, &key.access, &self.model) else { return };
+        let mut news = false;
+        for t in route.tiers.iter().flatten().filter(|t| t.provider.kind == Kind::Ollama) {
+            match learn_context(&self.state, &t.provider, &t.model).await {
+                Ok(new) => news |= new,
+                Err(e) => tracing::warn!("could not remember how much {} can read: {e:#}", t.model),
+            }
+        }
+        if news {
+            let context = context_of(&self.state.snapshot.load(), key, &self.model);
+            self.say(json!({ "type": "context", "model": self.model, "context": context }));
+        }
     }
 
     /// Runs the tools the model asked for. False when the person has to say something first.
@@ -819,6 +858,12 @@ impl Run {
         let mut body = json!({ "model": self.model, "stream": true, "messages": messages });
         if !offers.is_empty() {
             body["tools"] = offers.iter().map(|o| o.definition.clone()).collect();
+        }
+        // `on` is what such a model does anyway.
+        if let Some(effort) = self.effort.as_ref().filter(|e| *e != "on")
+            && thinking_of(snap, key, &self.model).is_some_and(|t| t.levels.contains(effort))
+        {
+            body["reasoning"] = json!({ "effort": effort });
         }
         let (tx, rx) = oneshot::channel();
         // Nothing from the browser is passed on: its cookie opens this gateway.

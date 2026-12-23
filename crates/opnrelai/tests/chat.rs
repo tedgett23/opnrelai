@@ -25,6 +25,8 @@ type Script = mpsc::UnboundedReceiver<String>;
 struct Model {
     seen: Arc<Mutex<Vec<Value>>>,
     scripts: Arc<Mutex<Vec<Script>>>,
+    /// What Ollama runs right now.
+    running: Arc<Mutex<Value>>,
 }
 
 impl Model {
@@ -40,10 +42,21 @@ impl Model {
         let list = json!({ "data": [
             { "id": "tiny", "context_length": 1000, "pricing": { "prompt": "0.000001", "completion": "0.000002" } },
             { "id": "text-embedding-3" },
+            { "id": "switch", "reasoning": { "mandatory": false, "default_enabled": true } },
         ] });
         let app = Router::new()
             .route("/v1/chat/completions", post(chat))
             .route("/v1/models", get(|| async move { Json(list) }))
+            .route("/api/ps", get(|State(m): State<Model>| async move { Json(m.running.lock().unwrap().clone()) }))
+            .route(
+                "/api/show",
+                post(|| async {
+                    Json(json!({
+                        "model_info": { "qwen.context_length": 1_000_000 },
+                        "thinking": { "values": [false, "off", "low", "high"], "default": "high" },
+                    }))
+                }),
+            )
             .with_state(self.clone());
         format!("{}/v1", serve(app).await)
     }
@@ -150,8 +163,9 @@ async fn start() -> (Db, Node, Model) {
 async fn chats_are_saved_with_what_they_cost() {
     let (db, n, model) = start().await;
     let options = n.ok("GET", "/chats/options", Value::Null).await;
-    let tiny = json!({ "id": "mock/tiny", "name": "tiny", "provider": "mock", "context": 1000 });
-    assert_eq!(options["models"], json!([tiny]), "models that cannot chat are left out");
+    let tiny = json!({ "id": "mock/tiny", "name": "tiny", "provider": "mock", "context": 1000, "thinking": null });
+    let switch = json!({ "id": "mock/switch", "name": "switch", "provider": "mock", "context": null, "thinking": { "levels": ["none", "on"], "default": "on" } });
+    assert_eq!(options["models"], json!([switch, tiny]), "models that cannot chat are left out");
 
     model.says(json!({ "content": "Hello" }));
     let said = events(ask(&n, json!({ "text": " Hi  there ", "today": "Friday" })).await).await;
@@ -394,5 +408,61 @@ async fn long_chats_are_compacted() {
     assert!(text(&model.last()["messages"][1]).contains("They like x"), "the last summary is part of it");
     let said = events(ask(&n, json!({ "chat": id, "compact": true })).await).await;
     assert_eq!(kinds(&said), ["error", "done"]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn models_think_as_much_as_they_are_told() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let model = Model::default();
+    let url = model.start().await;
+    n.add_provider(&url, json!({})).await;
+    n.add_provider(&url, json!({ "name": "ollama", "kind": "ollama", "keys": [] })).await;
+    let ollama = async |n: &Node| {
+        let (_, o) = n.api("GET", "/chats/options", Value::Null).await;
+        o["models"].as_array().unwrap().iter().find(|m| m["id"] == "ollama/tiny").unwrap().clone()
+    };
+    let (_, options) = n.api("GET", "/chats/options", Value::Null).await;
+    let of =
+        |id: &str| options["models"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap()["thinking"].clone();
+    assert_eq!(of("ollama/tiny"), json!({ "levels": ["none", "low", "high"], "default": "high" }));
+    assert_eq!(of("mock/switch"), json!({ "levels": ["none", "on"], "default": "on" }));
+    assert_eq!(of("mock/tiny"), Value::Null, "not offered if nobody says it can");
+
+    // Ollama only says how much it lets the model read once that runs.
+    assert_eq!(ollama(&n).await["context"], 1_000_000);
+    *model.running.lock().unwrap() = json!({ "models": [{ "name": "tiny", "context_length": 4096 }] });
+    model.says(json!({ "content": "Hi" }));
+    let said = events(ask(&n, json!({ "model": "ollama/tiny", "effort": "low", "text": "Hello" })).await).await;
+    assert_eq!(model.last()["reasoning"], json!({ "effort": "low" }));
+    let news = said.iter().find(|e| e["type"] == "context").unwrap();
+    assert_eq!((&news["model"], &news["context"]), (&json!("ollama/tiny"), &json!(4096)));
+    let id = said[0]["id"].as_str().unwrap();
+    assert_eq!(n.api("GET", &format!("/chats/{id}"), Value::Null).await.1["effort"], "low");
+    // It is remembered when the model is not running, also when the list is read again.
+    *model.running.lock().unwrap() = json!({ "models": [] });
+    let (_, providers) = n.api("GET", "/providers", Value::Null).await;
+    let list = providers.as_array().or(providers["providers"].as_array()).unwrap();
+    let provider = list.iter().find(|p| p["name"] == "ollama").unwrap()["id"].as_str().unwrap();
+    let (status, _) = n.api("POST", &format!("/providers/{provider}/sync"), Value::Null).await;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(ollama(&n).await["context"], 4096);
+
+    // Nothing is sent by default, and never what the model does not have.
+    let cases = [
+        ("ollama/tiny", Value::Null, Value::Null),
+        ("ollama/tiny", json!("max"), Value::Null),
+        ("mock/tiny", json!("low"), Value::Null),
+        ("mock/switch", json!("on"), Value::Null),
+        ("mock/switch", json!("none"), json!({ "effort": "none" })),
+    ];
+    for (name, effort, sent) in cases {
+        model.says(json!({ "content": "Hi" }));
+        let said = events(ask(&n, json!({ "model": name, "effort": effort, "text": "Hello" })).await).await;
+        assert!(said.iter().all(|e| e["type"] != "context"), "no news");
+        assert_eq!(model.last()["reasoning"], sent, "{name} {effort}");
+    }
     db.drop().await;
 }
