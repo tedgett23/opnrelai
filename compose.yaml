@@ -1,5 +1,7 @@
 # Start with: podman compose up -d   (or docker compose up -d), then open http://localhost:8080
 #
+# To build it yourself instead, add compose.build.yaml.
+#
 # Optional settings go in a .env file next to this one: PORT, DB_PASSWORD, MASTER_KEY, SECURE_COOKIES,
 # PRICE_LIST_URL.
 # Their names differ from the container's variables on purpose: podman-compose does not expand a
@@ -23,10 +25,7 @@ services:
       retries: 20
 
   opnrelai:
-    image: localhost/opnrelai:latest
-    build:
-      context: .
-      dockerfile: Containerfile
+    image: ghcr.io/tedgett23/opnrelai:latest
     restart: unless-stopped
     depends_on:
       postgres:

@@ -4,14 +4,29 @@
 
 ## Without container networking
 
-In some LXC containers, container networks do not work. Build and start with the host's network instead:
+In some LXC containers, container networks do not work. Get `compose.host.yaml` too, and start with the host's network instead:
 
 ```sh
-podman build --network=host --format docker -t localhost/opnrelai:latest .
+curl -O https://raw.githubusercontent.com/tedgett23/opnrelai/main/compose.host.yaml
 podman compose -f compose.yaml -f compose.host.yaml up -d
 ```
 
 Postgres then listens on port 5433, on localhost only.
+
+## Building from source
+
+In a copy of the repository:
+
+```sh
+podman compose -f compose.yaml -f compose.build.yaml up -d --build
+```
+
+Without container networking, build first, then start with all three files:
+
+```sh
+podman build --network=host --format docker -t localhost/opnrelai:latest .
+podman compose -f compose.yaml -f compose.host.yaml -f compose.build.yaml up -d
+```
 
 ## Settings
 
@@ -62,4 +77,4 @@ podman compose up -d
 
 With `compose.host.yaml`, give both `-f` files to each compose command, and add `-h 127.0.0.1 -p 5433` to `pg_dump` and `psql`.
 
-To upgrade, back up, get the new version and run `podman compose up -d --build`. The database is updated on start. There is no way back to an older version except restoring the backup.
+To upgrade, back up, then run `podman compose pull` and `podman compose up -d`. To choose the version yourself, change `latest` in `compose.yaml` to one such as `0.1.0`. The database is updated on start. There is no way back to an older version except restoring the backup.

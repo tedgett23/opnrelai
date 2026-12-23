@@ -38,7 +38,8 @@ A self-hosted gateway with keys, costs, limits, logs and chat. Every feature is 
 You need Podman or Docker, with Compose.
 
 ```sh
-podman compose up -d --build     # or: docker compose up -d --build
+curl -O https://raw.githubusercontent.com/tedgett23/opnrelai/main/compose.yaml
+podman compose up -d     # or: docker compose up -d
 ```
 
 1. Open http://localhost:8080 and create the admin account **straight away**. Until you do, anyone who can reach the page can create it.
@@ -48,7 +49,7 @@ podman compose up -d --build     # or: docker compose up -d --build
 > [!IMPORTANT]
 > Back up the [master key](docs/running.md#the-master-key). Without it, the provider keys you saved cannot be read.
 
-In an LXC container without container networking? [Use the host's network](docs/running.md#without-container-networking). Going online? [Read this first](docs/running.md#putting-it-on-the-internet).
+Want to build it yourself? [Build from source](docs/running.md#building-from-source). In an LXC container without container networking? [Use the host's network](docs/running.md#without-container-networking). Going online? [Read this first](docs/running.md#putting-it-on-the-internet).
 
 ## Connect your apps
 

@@ -1,0 +1,8 @@
+# Builds OpnRelAI from this folder instead of downloading it:
+#   podman compose -f compose.yaml -f compose.build.yaml up -d --build
+services:
+  opnrelai:
+    image: localhost/opnrelai:latest
+    build:
+      context: .
+      dockerfile: Containerfile
