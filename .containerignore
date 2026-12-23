@@ -1,0 +1,9 @@
+.git
+target
+**/data
+**/master.key
+**/.env
+**/.env.*
+web/node_modules
+web/build
+web/.svelte-kit

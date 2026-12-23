@@ -1,0 +1,53 @@
+# Start with: podman compose up -d   (or docker compose up -d), then open http://localhost:8080
+#
+# Optional settings go in a .env file next to this one: PORT, DB_PASSWORD, MASTER_KEY, SECURE_COOKIES.
+# Their names differ from the container's variables on purpose: podman-compose does not expand a
+# variable that refers to its own name.
+services:
+  postgres:
+    image: docker.io/library/postgres:19-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: opnrelai
+      POSTGRES_DB: opnrelai
+      # Postgres is not published outside this compose network. Changing this later does not
+      # change the password of an existing database.
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-opnrelai}
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: pg_isready -U opnrelai
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  opnrelai:
+    image: localhost/opnrelai:latest
+    build:
+      context: .
+      dockerfile: Containerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://opnrelai:${DB_PASSWORD:-opnrelai}@postgres:5432/opnrelai
+      # Optional. Without it, a key is generated in the data volume on first start.
+      OPNRELAI_MASTER_KEY: ${MASTER_KEY:-}
+      # Set to true once the UI is served over HTTPS.
+      OPNRELAI_SECURE_COOKIES: ${SECURE_COOKIES:-false}
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - data:/data
+    healthcheck:
+      test: ["CMD", "/opnrelai", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # Lets streaming responses finish when the container stops.
+    stop_grace_period: 35s
+
+volumes:
+  postgres:
+  data:

@@ -1,0 +1,128 @@
+# OpnRelAI
+
+A self-hosted AI gateway: one endpoint, compatible with OpenAI and Anthropic clients, in front of your model providers. Apache 2.0, with no paid tier.
+
+**Status: early development.** Working today: OpenAI, Anthropic, OpenRouter and custom OpenAI-compatible providers, streaming, routes with fallbacks, virtual keys, costs, request logs with a conversation view, a dashboard, organizations, teams, roles, budgets and rate limits, an audit log, an MCP gateway, and running several nodes. SSO is planned but not built yet. The database schema may change without a migration path until the first release.
+
+## Run it
+
+```sh
+podman compose up -d --build     # or: docker compose up -d --build
+```
+
+Open http://localhost:8080 and create the admin account **straight away**: until you do, anyone who can reach the page can create it. Then add a provider, create a virtual key, and send a request:
+
+```sh
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-opn-..." -H "Content-Type: application/json" \
+  -d '{"model": "openai/MODEL", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+If container networking is unavailable, as in some LXC containers, build with `podman build --network=host -t localhost/opnrelai:latest .` and start with `podman compose -f compose.yaml -f compose.host.yaml up -d`.
+
+**Back up the master key.** Provider API keys are encrypted with it. Unless you set one (`MASTER_KEY` in `.env` for compose), it is generated as `master.key` in the `data` volume.
+
+## Using it
+
+- **Endpoints:** `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`.
+- **Model names:** `provider/model` picks a provider and accepts any model. A bare model name goes to the oldest provider that lists it.
+- **Requests pass through unchanged** when the provider speaks the client's API, apart from the model name and a request for token counts on streamed chats. New provider features then work without an update here.
+- **Mixing APIs:** chat completions and Anthropic messages are translated into each other, so an OpenAI client can use Claude and an Anthropic client can use other models. Features with no equivalent on the other side are dropped or refused. The Responses API is not translated.
+- **Routes** give a model name of your own to one or more targets. Traffic is split by weight, and the next step is tried when a provider is down, rate limited or rejects its key. Once a response has started it is not retried.
+- **Several keys per provider** share traffic by weight and stand in for each other.
+- **Headers:** only `Content-Type` and `Accept`, plus Anthropic's version and beta headers, reach the provider unless you allow others on the provider's settings. To forward a caller's own `Authorization`, have callers send their OpnRelAI key in `x-opnrelai-key`. OpnRelAI keys themselves are never forwarded.
+
+### Anthropic clients and Claude Code
+
+```sh
+export ANTHROPIC_BASE_URL=http://localhost:8080
+export ANTHROPIC_AUTH_TOKEN=sk-opn-...
+```
+
+### Logs and costs
+
+Every request is logged with its model, tokens, cost and timing, and kept for 30 days by default. Prompts, responses and header values are **not** saved unless you turn that on in the settings.
+
+Costs are estimates: token counts times a price list built into the program, or the cost OpenRouter reports. Set your own price for any model under Providers. `scripts/update-catalog.py` refreshes the built-in list.
+
+If Postgres is down, up to 20,000 logs (or 256 MB) wait in memory on each node. Logs past that limit are dropped, and waiting ones are lost if the node stops before Postgres returns.
+
+### People, teams and organizations
+
+- **People** are added by email from the People page. No email is sent: you get a one-time link to pass on. Members create their own keys and see their own usage.
+- **Team admins** manage their team's people and keys. **Organization admins** manage everything in their organization. **Install admins** manage everything, including providers, routes and accounts. Custom roles give members some of an organization admin's permissions.
+- **Organizations** keep people, keys, logs and costs apart. You start with one, and most installs need no more. Providers and routes are shared by all of them unless you choose one when adding them.
+- **Leaving** an organization or team deletes the personal keys someone had there. Keys that belong to the team or organization stay.
+
+### Models, budgets and rate limits
+
+Everything is allowed until you set something. Organizations, teams, people and keys can each have a list of allowed models and any number of limits on cost, tokens or requests, per minute, hour, day, week or month (UTC). A request must pass at every level, so a lower level can only narrow what the one above allows.
+
+- **Overspend:** nodes count in memory and share totals about once a second. Requests already running can finish, so spending may go slightly over.
+- **Strict limits** check Postgres before every request. Strict request limits are exact. Strict cost and token limits can still be passed by requests already running.
+- **If Postgres is down,** each node keeps to its share of what was left, and requests under a strict limit are refused.
+- **Models without a price** count as free towards a cost budget.
+- **Replies that end early** are charged at an estimate when the provider did not report usage.
+
+### MCP tools
+
+Add MCP servers under *MCP servers*, and point apps at one address with a virtual key:
+
+```json
+{
+  "mcpServers": {
+    "opnrelai": {
+      "type": "http",
+      "url": "http://localhost:8080/mcp",
+      "headers": { "Authorization": "Bearer YOUR_VIRTUAL_KEY" }
+    }
+  }
+}
+```
+
+`/mcp` offers the tools of every server the key may use, named `server__tool`. `/mcp/server` offers one server under its own names, with its prompts and resources too.
+
+- **Versions.** Clients and servers can each use MCP 2025-03-26, 2025-06-18, 2025-11-25 or 2026-07-28, over streamable HTTP. OpnRelAI translates between them. One thing does not translate: a server can only ask the person a question (elicitation, sampling, roots) when client and server are both on 2026-07-28, or both on an older version. Otherwise it is told that the client cannot answer.
+- **Signing in to servers.** Nothing, fixed headers, one OAuth account for everyone, or everyone's own OAuth account. Personal accounts are connected under *MCP tools* and only work with personal keys. Sign-in needs the address people open OpnRelAI at to be the same each time.
+- **Who may use what.** Tools can be switched off for everyone, or allowed per organization, team, person and key, written as `server/tool` with `*` as a wildcard. Every level must allow a tool. Prompts and resources need access to all of a server (`server/*`).
+- **Code mode.** A switch per server. Instead of every tool, apps get four: `listToolFiles`, `readToolFile`, `getToolDocs` and `executeToolCode`. The model looks up what it needs and calls it from one short script, so tool definitions and results in between stay out of its context. That saves tokens with many tools or steps, and costs some with only a few tools. On `/mcp`, servers without code mode are still listed as usual.
+  - Scripts are written in Starlark, a small language that looks like Python. Each runs in a process of its own without secrets, files or network, for up to 2 minutes, 200 calls and 64 MB of data.
+  - Every call in a script follows the same access rules and limits, and is logged under the script.
+  - Apps that ask for permission before each tool only see the script. Switch off tools you do not want scripts to use.
+  - A server cannot ask the person a question in the middle of a script.
+- **Limits and logs.** Tool calls have their own limit, and do not count as model requests. They are logged with the rest. Arguments and results are only saved when saving content is on.
+- Not passed on: resource subscriptions, tasks, and log messages to clients on older versions.
+
+## Settings
+
+These are the program's own variables. With compose, put `PORT`, `DB_PASSWORD`, `MASTER_KEY` or `SECURE_COOKIES` in a `.env` file instead.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgres://opnrelai:opnrelai@localhost:5432/opnrelai` | Must be a direct or session-pooled connection, because config updates use `LISTEN` |
+| `OPNRELAI_MASTER_KEY` | generated | 32 bytes in base64: `openssl rand -base64 32` |
+| `OPNRELAI_SECURE_COOKIES` | `false` | Set to `true` when the UI is served over HTTPS |
+| `OPNRELAI_LISTEN` | `0.0.0.0:8080` | |
+| `OPNRELAI_DATA_DIR` | `data` | Where a generated master key is kept |
+| `OPNRELAI_MAX_BODY_MB` | `64` | |
+| `OPNRELAI_UPSTREAM_IDLE_SECS` | `600` | How long a provider may stay silent |
+| `OPNRELAI_DRAIN_SECS` | `30` | How long running requests get to finish on shutdown |
+| `OPNRELAI_LOG` | `info` | |
+
+## Several nodes
+
+Run any number of nodes against the same Postgres with the **same `OPNRELAI_MASTER_KEY`**, behind any load balancer that checks `/healthz`. Changes reach every node through Postgres notifications. If Postgres goes down, running nodes keep relaying with the configuration they have; signing in and making changes wait until it returns. Starting a node needs Postgres.
+
+## Development
+
+Needs Rust, Node 24, pnpm and a Postgres the tests may create databases in.
+
+```sh
+podman run -d --name opnrelai-dev-pg --network=host -e POSTGRES_USER=opnrelai -e POSTGRES_PASSWORD=dev \
+  docker.io/library/postgres:19-alpine -c port=5442 -c listen_addresses=127.0.0.1
+(cd web && pnpm install && pnpm build)   # embedded into the binary
+cargo test                               # TEST_DATABASE_URL overrides the database above
+DATABASE_URL=postgres://opnrelai:dev@127.0.0.1:5442/opnrelai cargo run
+(cd web && pnpm dev)                     # live-reloading UI, proxied to :8080
+scripts/ha-test.py target/release/opnrelai   # three nodes, with one node and Postgres killed under load
+```

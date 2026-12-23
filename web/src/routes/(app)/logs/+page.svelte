@@ -1,0 +1,118 @@
+<script lang="ts">
+	import { goto, invalidateAll } from '$app/navigation';
+	import { navigating, page } from '$app/state';
+	import { api, count, duration, message, money, RANGES, time, type Log } from '#lib/api.ts';
+	import Status from '#lib/components/Status.svelte';
+	import { CodeXml, RefreshCw, Search, Wrench } from '@lucide/svelte';
+	import type { PageProps } from './$types';
+	let { data }: PageProps = $props();
+
+	// Pages loaded after the first. They reset whenever the filters change or the list refreshes.
+	let extra = $derived.by(() => {
+		let pages = $state({ from: data.page, logs: [] as Log[], more: data.page.more });
+		return pages;
+	});
+	const logs = $derived([...data.page.logs, ...extra.logs]);
+	let busy = $state(false), error = $state('');
+
+	const unique = (list: (string | null)[][]) => [...new Map(list.filter(([id]) => id) as [string, string][])];
+	const teams = $derived(unique(data.keys.map((k) => [k.team_id, k.team])));
+	const owners = $derived(unique(data.keys.map((k) => [k.user_id, k.owner])));
+
+	const params = $derived(page.url.searchParams);
+	const filtered = $derived(['q', 'key', 'team', 'user', 'status', 'kind'].some((k) => params.get(k)));
+
+	// Filters live in the address, so going back from a log restores them.
+	function filter(name: string, value: string) {
+		const next = new URLSearchParams(params.toString());
+		if (value) next.set(name, value);
+		else next.delete(name);
+		goto(`/logs?${next}`, { reset: false, replace: true });
+	}
+	let typing: ReturnType<typeof setTimeout>;
+	function search(value: string) {
+		clearTimeout(typing);
+		typing = setTimeout(() => filter('q', value), 250);
+	}
+	async function more() {
+		busy = true;
+		error = '';
+		const into = extra;
+		try {
+			const next = new URLSearchParams(params.toString());
+			next.set('before', logs[logs.length - 1].id);
+			const res = await api<{ logs: Log[]; more: boolean }>(`/logs?${next}`);
+			into.logs = [...into.logs, ...res.logs];
+			into.more = res.more;
+		} catch (e) {
+			error = message(e);
+		}
+		busy = false;
+	}
+</script>
+
+<header class="mb-6 flex items-center justify-between gap-4">
+	<h1 class="text-xl font-semibold">Logs</h1>
+	<button class="btn" onclick={() => invalidateAll()}><RefreshCw size={14} />Refresh</button>
+</header>
+
+<div class="mb-4 flex flex-wrap gap-2">
+	<select class="field w-auto" aria-label="Time range" value={params.get('range') ?? '24h'} onchange={(e) => filter('range', e.currentTarget.value)}>
+		{#each RANGES as [value, text] (value)}<option {value}>{text}</option>{/each}
+	</select>
+	<label class="relative min-w-48 flex-1">
+		<span class="sr-only">Search models, providers and tools</span>
+		<Search size={14} class="absolute top-1/2 left-3 -translate-y-1/2 text-muted" />
+		<input class="field pl-8" type="search" placeholder="Model, provider or tool" value={params.get('q') ?? ''} oninput={(e) => search(e.currentTarget.value)} />
+	</label>
+	<select class="field w-auto" aria-label="Virtual key" value={params.get('key') ?? ''} onchange={(e) => filter('key', e.currentTarget.value)}>
+		<option value="">All keys</option>
+		{#each data.keys as k (k.id)}<option value={k.id}>{k.name}</option>{/each}
+	</select>
+	{#each [['team', 'All teams', teams], ['user', 'Everyone', owners]] as const as [name, all, list] (name)}
+		{#if list.length}
+			<select class="field w-auto" aria-label={name === 'team' ? 'Team' : 'Person'} value={params.get(name) ?? ''} onchange={(e) => filter(name, e.currentTarget.value)}>
+				<option value="">{all}</option>
+				{#each list as [id, text] (id)}<option value={id}>{text}</option>{/each}
+			</select>
+		{/if}
+	{/each}
+	<select class="field w-auto" aria-label="Kind" value={params.get('kind') ?? ''} onchange={(e) => filter('kind', e.currentTarget.value)}>
+		<option value="">Models and tools</option><option value="model">Model requests</option><option value="tool">Tool calls</option>
+	</select>
+	<select class="field w-auto" aria-label="Result" value={params.get('status') ?? ''} onchange={(e) => filter('status', e.currentTarget.value)}>
+		<option value="">All results</option><option value="ok">Succeeded</option><option value="error">Failed</option>
+	</select>
+</div>
+
+{#if !data.settings.log_content}
+	<p class="mb-4 text-muted">Prompts and responses are not being saved. {#if data.me.can('settings')}<a class="text-accent underline underline-offset-2" href="/settings">Change this in settings</a> to see conversations for new requests.{/if}</p>
+{/if}
+
+{#if logs.length}
+	<div class={['panel overflow-x-auto transition-opacity', navigating.to?.url.pathname === '/logs' && 'opacity-50']}>
+		<table class="w-full">
+			<thead><tr><th>Time</th><th>Model or tool</th><th>Key</th><th>Result</th><th class="text-right">Tokens in / out</th><th class="text-right">Cost</th><th class="text-right">Duration</th></tr></thead>
+			<tbody class="tabular-nums">
+				{#each logs as l (l.id)}
+					<tr class="relative hover:bg-page">
+						<td class="whitespace-nowrap"><a href="/logs/{l.id}" class="after:absolute after:inset-0">{time(l.ts)}</a></td>
+						<td class="break-all">{#if l.api === 'tools/code'}<CodeXml size={14} class="mr-1.5 inline text-muted" aria-label="Script" />{:else if l.api === 'tools/call'}<Wrench size={14} class="mr-1.5 inline text-muted" aria-label="Tool call" />{/if}{l.requested_model}{#if l.provider && l.requested_model !== `${l.provider}/${l.model}`}<span class="block text-xs text-muted">{l.provider}/{l.model}</span>{/if}{#if l.parent_id}<span class="block text-xs text-muted">From a script</span>{/if}</td>
+						<td>{l.key_name}</td>
+						<td><Status log={l} /></td>
+						<td class="text-right whitespace-nowrap">{l.input_tokens === null ? '–' : `${count(l.input_tokens)} / ${count(l.output_tokens ?? 0)}`}</td>
+						<td class="text-right">{l.cost_nanos === null ? '–' : money(l.cost_nanos)}</td>
+						<td class="text-right whitespace-nowrap">{duration(l.latency_ms)}</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
+	{#if error}<p class="mt-4 text-danger" role="alert">{error}</p>{/if}
+	{#if extra.more}<div class="mt-4 text-center"><button class="btn" disabled={busy} onclick={more}>Load more</button></div>{/if}
+{:else}
+	<div class="panel p-10 text-center">
+		<p class="font-medium">{filtered ? 'No requests match these filters' : 'No requests in this period'}</p>
+		<p class="mt-1 text-muted">{filtered ? 'Try a longer period or fewer filters.' : 'They show up here within a second of finishing.'}</p>
+	</div>
+{/if}

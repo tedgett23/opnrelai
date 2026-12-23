@@ -1,0 +1,251 @@
+import { error, isHttpError } from '@sveltejs/kit';
+
+export type User = { id: string; email: string; name: string; is_admin: boolean };
+export type Perm = 'keys' | 'people' | 'limits' | 'logs' | 'content' | 'settings' | 'audit';
+export type OrgRef = { id: string; name: string; member: boolean; permissions: Perm[] };
+export type Status = {
+	setup_done: boolean;
+	user: User | null;
+	version: string;
+	orgs?: OrgRef[];
+	/** Teams the person belongs to, and whether they run them. */
+	teams?: Record<string, boolean>;
+};
+export type Limit = {
+	metric: 'cost' | 'tokens' | 'requests' | 'tool_calls';
+	period: 'minute' | 'hour' | 'day' | 'week' | 'month';
+	/** Billionths of a dollar for cost. */
+	amount: number;
+	strict: boolean;
+	used: number;
+};
+/** What can be set on an org, team, person or key. Null models or tools means no restriction. */
+export type Access = { models: string[] | null; tools: string[] | null; limits: Limit[] };
+export type Org = Access & { id: string; name: string; people: number; teams: number; cost_nanos: number };
+export type Team = Access & { id: string; name: string; keys: number; members: { user_id: string; name: string; role: Role }[] };
+export type Role = 'admin' | 'member';
+export type Person = Access & {
+	user_id: string;
+	email: string;
+	name: string;
+	disabled: boolean;
+	pending: boolean;
+	role: Role;
+	role_id: string | null;
+	role_name: string | null;
+	teams: string[];
+};
+export type Account = { id: string; email: string; name: string; is_admin: boolean; disabled: boolean; pending: boolean; orgs: string[] };
+export type CustomRole = { id: string; name: string; permissions: Perm[]; people: number };
+export type AuditEntry = { id: string; ts: string; actor: string; action: string; target: string; details: Record<string, unknown>; install: boolean };
+export type Kind = 'openai' | 'anthropic' | 'openrouter' | 'custom';
+export type Provider = {
+	id: string;
+	org_id: string | null;
+	name: string;
+	kind: Kind;
+	base_url: string;
+	enabled: boolean;
+	forward_headers: string[];
+	keys: { id: string; hint: string; weight: number }[];
+	model_count: number;
+	example_model: string | null;
+	created_at: string;
+};
+/** USD per million tokens. */
+export type Price = {
+	input: number;
+	output: number;
+	cache_read?: number;
+	cache_write?: number;
+	cache_write_1h?: number;
+	long?: Price & { above: number };
+};
+export type Model = { model: string; price: Price | null; custom: boolean };
+export type Target = { provider_id: string; model: string; tier: number; weight: number };
+export type Route = { id: string; org_id: string | null; name: string; targets: Target[] };
+export type Settings = { log_content: boolean; log_headers: boolean; log_retention_days: number };
+export type Log = {
+	id: string;
+	/** The code mode script this was a part of. */
+	parent_id: string | null;
+	ts: string;
+	key_id: string;
+	key_name: string;
+	api: string;
+	requested_model: string;
+	provider: string | null;
+	model: string | null;
+	status: number;
+	error: string | null;
+	streamed: boolean;
+	latency_ms: number;
+	ttft_ms: number | null;
+	input_tokens: number | null;
+	cache_read_tokens: number | null;
+	cache_write_tokens: number | null;
+	output_tokens: number | null;
+	reasoning_tokens: number | null;
+	cost_nanos: number | null;
+	attempts: { provider: string; model: string; status: number | null; error: string | null; ms: number }[];
+	has_content: boolean;
+};
+export type LogDetail = Log & {
+	headers: string | null;
+	request: string | null;
+	response: string | null;
+	team: string | null;
+	person: string | null;
+	hidden: boolean;
+	/** What a script called. */
+	calls: Log[];
+};
+export type McpAuth = 'none' | 'headers' | 'shared' | 'personal';
+export type McpServer = {
+	id: string;
+	org_id: string | null;
+	name: string;
+	url: string;
+	auth: McpAuth;
+	header_names: string[];
+	client_id: string | null;
+	has_client_secret: boolean;
+	enabled: boolean;
+	code_mode: boolean;
+	forward_headers: string[];
+	/** Null until it has been reached. */
+	version: string | null;
+	tool_count: number;
+	disabled_count: number;
+	error: string | null;
+	/** Accounts that work. */
+	connected: number;
+};
+export type McpTool = {
+	name: string;
+	title: string | null;
+	description: string;
+	hints: { readOnlyHint?: boolean; destructiveHint?: boolean } | null;
+	enabled: boolean;
+};
+/** An MCP server as everyone sees it. */
+export type Connection = {
+	id: string;
+	name: string;
+	personal: boolean;
+	connected: boolean;
+	broken: boolean;
+	code_mode: boolean;
+	tools: { name: string; title: string | null; description: string }[];
+};
+export type Top = { name: string; requests: number; tokens: number; cost_nanos: number };
+export type Stats = {
+	totals: {
+		requests: number;
+		errors: number;
+		input_tokens: number;
+		output_tokens: number;
+		cost_nanos: number;
+		unpriced: number;
+		p50_ms: number | null;
+		p95_ms: number | null;
+	};
+	bucket: 'minute' | 'hour' | 'day';
+	series: { ts: string; requests: number; errors: number; cost_nanos: number }[];
+	models: Top[];
+	keys: Top[];
+	teams: Top[];
+	people: Top[];
+	tools: { name: string; calls: number; errors: number; p50_ms: number }[];
+};
+export type Key = Access & {
+	id: string;
+	name: string;
+	key_hint: string;
+	enabled: boolean;
+	expires_at: string | null;
+	created_at: string;
+	team_id: string | null;
+	team: string | null;
+	user_id: string | null;
+	owner: string | null;
+};
+
+type Fetch = typeof fetch;
+
+const ORG = 'opnrelai-org';
+/** The org being looked at. Null means the server's default, the person's first. */
+export const chosenOrg = () => localStorage.getItem(ORG);
+export function chooseOrg(id: string | null) {
+	if (id) localStorage.setItem(ORG, id);
+	else localStorage.removeItem(ORG);
+}
+
+export async function api<T>(
+	path: string,
+	method = 'GET',
+	body?: unknown,
+	fetcher: Fetch = fetch
+): Promise<T> {
+	let res: Response;
+	const org = chosenOrg();
+	if (org) path += `${path.includes('?') ? '&' : '?'}org=${org}`;
+	try {
+		res = await fetcher(`/api${path}`, {
+			method,
+			headers: body === undefined ? {} : { 'content-type': 'application/json' },
+			body: body === undefined ? undefined : JSON.stringify(body)
+		});
+	} catch {
+		throw new Error('Could not reach the server. Check that it is running.');
+	}
+	if (res.status === 204) return undefined as T;
+	const data = await res.json().catch(() => null);
+	if (!res.ok) {
+		const text: string = data?.error ?? `The server returned an error (${res.status}).`;
+		// While a page loads, SvelteKit shows this kind on the error page.
+		if (fetcher !== fetch) error(res.status, text);
+		throw new Error(text);
+	}
+	return data as T;
+}
+
+export const message = (e: unknown) => (isHttpError(e) ? e.body.message : e instanceof Error ? e.message : String(e));
+
+export const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { dateStyle: 'medium' });
+
+const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+/** 1,284 stays whole; 12,900 becomes 12.9K. */
+export const count = (n: number) => (n < 10_000 ? n.toLocaleString() : compact.format(n));
+
+/** Small amounts keep enough digits to be told apart from zero. */
+export function money(nanos: number) {
+	const usd = nanos / 1e9;
+	const digits = usd === 0 || usd >= 1 ? 2 : usd >= 0.01 ? 3 : 6;
+	return usd.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: digits });
+}
+
+/** A share of traffic. Never rounds a small share to nothing, or a large one to everything. */
+export function share(weight: number, total: number) {
+	const percent = (100 * (weight || 0)) / (total || 1);
+	if (percent > 0 && percent < 1) return '<1%';
+	if (percent > 99 && percent < 100) return '>99%';
+	return `${Math.round(percent)}%`;
+}
+
+export const duration = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`);
+
+export const time = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+
+/** An amount in the unit of its limit. */
+export const amount = (metric: Limit['metric'], n: number) => (metric === 'cost' ? money(n) : `${count(n)} ${metric.replace('_', ' ')}`);
+
+/** Headers that hold credentials, so forwarding them needs a confirmation. */
+export const SENSITIVE = ['authorization', 'cookie', 'x-api-key', 'api-key', 'x-goog-api-key'];
+
+export const RANGES = [
+	['1h', 'Last hour'],
+	['24h', 'Last 24 hours'],
+	['7d', 'Last 7 days'],
+	['30d', 'Last 30 days']
+] as const;

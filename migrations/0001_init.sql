@@ -1,0 +1,381 @@
+-- Install-wide facts. `key_check` is a known value encrypted with the master key, so a node
+-- started with the wrong key refuses to run instead of failing on every request.
+create table instance (
+    id         boolean primary key default true check (id),
+    key_check  bytea not null,
+    log_retention_days int not null default 30 check (log_retention_days between 1 and 3650),
+    created_at timestamptz not null default now()
+);
+
+-- Bumped by triggers whenever anything the relay caches changes. Nodes compare it to their own copy.
+create table config_version (
+    id      boolean primary key default true check (id),
+    version bigint not null default 1
+);
+insert into config_version default values;
+
+-- Every `models` column below lists what may be used, as `provider/model` or route names with `*`
+-- as a wildcard. Null means anything the level above allows. `tools` does the same for MCP tools, as
+-- `server/tool`.
+create table orgs (
+    id          uuid primary key,
+    name        text not null unique,
+    models      text[],
+    tools       text[],
+    log_content boolean not null default false,      -- keep prompts and responses
+    log_headers boolean not null default false,      -- keep request header values, credentials masked
+    created_at  timestamptz not null default now()
+);
+
+create table users (
+    id            uuid primary key,
+    email         text not null,
+    name          text not null default '',
+    password_hash text,                              -- null for users who only sign in with SSO
+    is_admin      boolean not null default false,    -- administers the whole install
+    disabled      boolean not null default false,
+    created_at    timestamptz not null default now()
+);
+create unique index users_email_key on users (lower(email));
+
+-- Named sets of permissions, for org members who need more than their own keys but less than everything.
+create table roles (
+    id          uuid primary key,
+    name        text not null unique,
+    permissions text[] not null
+);
+
+create table org_members (
+    org_id  uuid not null references orgs on delete cascade,
+    user_id uuid not null references users on delete cascade,
+    role    text not null check (role in ('admin', 'member')),
+    role_id uuid references roles on delete set null,    -- adds to what a member may do
+    models  text[],
+    tools   text[],
+    primary key (org_id, user_id)
+);
+create index org_members_user on org_members (user_id);
+
+create table teams (
+    id         uuid primary key,
+    org_id     uuid not null references orgs on delete cascade,
+    name       text not null,
+    models     text[],
+    tools      text[],
+    created_at timestamptz not null default now(),
+    unique (org_id, name),
+    unique (org_id, id)
+);
+
+create table team_members (
+    org_id  uuid not null,
+    team_id uuid not null,
+    user_id uuid not null,
+    role    text not null check (role in ('admin', 'member')),
+    primary key (team_id, user_id),
+    foreign key (org_id, team_id) references teams (org_id, id) on delete cascade,
+    -- leaving the org means leaving its teams
+    foreign key (org_id, user_id) references org_members (org_id, user_id) on delete cascade
+);
+create index team_members_user on team_members (user_id);
+
+create table sessions (
+    token_hash bytea primary key,
+    user_id    uuid not null references users on delete cascade,
+    expires_at timestamptz not null,
+    created_at timestamptz not null default now()
+);
+create index sessions_user on sessions (user_id);
+create index sessions_expiry on sessions (expires_at);
+
+-- One-time links for choosing a password: for new people, and for those who forgot theirs.
+create table invites (
+    token_hash bytea primary key,
+    user_id    uuid not null references users on delete cascade,
+    expires_at timestamptz not null
+);
+create index invites_user on invites (user_id);
+
+create table providers (
+    id              uuid primary key,
+    org_id          uuid references orgs on delete cascade,   -- null: shared by every org
+    name            text not null check (name ~ '^[a-z0-9][a-z0-9._-]{0,62}$'),
+    kind            text not null check (kind in ('openai', 'anthropic', 'openrouter', 'custom')),
+    base_url        text not null,
+    enabled         boolean not null default true,
+    forward_headers text[] not null default '{}',
+    created_at      timestamptz not null default now(),
+    unique nulls not distinct (org_id, name)
+);
+
+create table provider_keys (
+    id          uuid primary key,
+    provider_id uuid not null references providers on delete cascade,
+    key_enc     bytea not null,
+    key_hint    text not null,
+    weight      int not null default 1 check (weight between 1 and 1000),
+    created_at  timestamptz not null default now()
+);
+create index provider_keys_provider on provider_keys (provider_id);
+
+-- Prices are JSON in the shape of pricing::Price, in USD per million tokens.
+create table provider_models (
+    provider_id  uuid not null references providers on delete cascade,
+    model        text not null,
+    listed       boolean not null default true,      -- false: only here to hold a custom price
+    list_price   jsonb,                              -- from the provider's own model list
+    custom_price jsonb,                              -- set by an administrator; always wins
+    primary key (provider_id, model)
+);
+
+-- A model name of your own, served by an ordered set of targets. Targets in the same tier share
+-- traffic by weight; the next tier is used when every target in this one fails.
+create table routes (
+    id         uuid primary key,
+    org_id     uuid references orgs on delete cascade,        -- null: shared by every org
+    name       text not null,
+    created_at timestamptz not null default now(),
+    unique nulls not distinct (org_id, name)
+);
+
+create table route_targets (
+    route_id    uuid not null references routes on delete cascade,
+    position    int not null,
+    provider_id uuid not null references providers on delete cascade,
+    model       text not null,
+    tier        int not null,
+    weight      int not null default 1 check (weight between 1 and 1000),
+    primary key (route_id, position)
+);
+create index route_targets_provider on route_targets (provider_id);
+
+create table virtual_keys (
+    id         uuid primary key,
+    org_id     uuid not null references orgs on delete cascade,
+    team_id    uuid,
+    user_id    uuid,                                  -- set for personal keys
+    name       text not null,
+    models     text[],
+    tools      text[],
+    key_hash   bytea not null unique,
+    key_hint   text not null,
+    enabled    boolean not null default true,
+    expires_at timestamptz,
+    created_at timestamptz not null default now(),
+    -- a key's team must belong to the key's org
+    foreign key (org_id, team_id) references teams (org_id, id) on delete cascade,
+    -- personal keys go when their owner leaves the org, or the team the key is for
+    foreign key (org_id, user_id) references org_members (org_id, user_id) on delete cascade,
+    foreign key (team_id, user_id) references team_members (team_id, user_id) on delete cascade
+);
+create index virtual_keys_team on virtual_keys (team_id);
+create index virtual_keys_user on virtual_keys (user_id);
+
+-- Budgets and rate limits. One applies to a key, a person in an org, a team, or the whole org when
+-- none of those is set. A request must fit within every limit above it.
+create table limits (
+    id      uuid primary key,
+    org_id  uuid not null references orgs on delete cascade,
+    team_id uuid,
+    user_id uuid,
+    key_id  uuid references virtual_keys on delete cascade,
+    metric  text not null check (metric in ('cost', 'tokens', 'requests', 'tool_calls')),
+    period  text not null check (period in ('minute', 'hour', 'day', 'week', 'month')),
+    amount  bigint not null check (amount > 0),          -- billionths of a US dollar for cost
+    strict  boolean not null default false,              -- ask Postgres before every request
+    check (num_nonnulls(team_id, user_id, key_id) <= 1),
+    unique nulls not distinct (org_id, team_id, user_id, key_id, metric, period),
+    foreign key (org_id, team_id) references teams (org_id, id) on delete cascade,
+    foreign key (org_id, user_id) references org_members (org_id, user_id) on delete cascade
+);
+
+-- MCP servers whose tools are offered through /mcp.
+create table mcp_servers (
+    id              uuid primary key,
+    org_id          uuid references orgs on delete cascade,   -- null: shared by every org
+    -- no underscores, so `server__tool` can only be read one way
+    name            text not null check (name ~ '^[a-z0-9][a-z0-9-]{0,30}$'),
+    url             text not null,
+    -- headers: the same fixed ones for everyone. shared, personal: OAuth, connected once by an
+    -- administrator or by each person.
+    auth            text not null check (auth in ('none', 'headers', 'shared', 'personal')),
+    headers_enc     bytea,                                    -- JSON object of names and values
+    header_names    text[] not null default '{}',
+    oauth_enc       bytea,                                    -- our registration with its authorization server
+    enabled         boolean not null default true,
+    forward_headers text[] not null default '{}',
+    disabled_tools  text[] not null default '{}',
+    code_mode       boolean not null default false,           -- clients get four tools to run scripts with
+    version         text,                                     -- of MCP, as last seen
+    capabilities    jsonb not null default '{}',
+    instructions    text,
+    created_at      timestamptz not null default now(),
+    unique nulls not distinct (org_id, name)
+);
+
+create table mcp_tools (
+    server_id  uuid not null references mcp_servers on delete cascade,
+    name       text not null,
+    definition json not null,                                 -- not jsonb, which would reorder parameters
+    primary key (server_id, name)
+);
+
+-- Apart from mcp_servers, so checking on a server does not make every node reload.
+create table mcp_status (
+    server_id  uuid primary key references mcp_servers on delete cascade,
+    checked_at timestamptz not null default now(),
+    error      text
+);
+
+create table mcp_tokens (
+    server_id  uuid not null references mcp_servers on delete cascade,
+    user_id    uuid references users on delete cascade,       -- null when everyone shares it
+    token_enc  bytea not null,
+    broken     boolean not null default false,                -- must be connected again
+    scope      text not null default '',                      -- to ask for next time
+    updated_at timestamptz not null default now(),
+    unique nulls not distinct (server_id, user_id)
+);
+create index mcp_tokens_user on mcp_tokens (user_id);
+
+-- OAuth logins under way.
+create table mcp_logins (
+    state_hash bytea primary key,
+    server_id  uuid not null references mcp_servers on delete cascade,
+    user_id    uuid not null references users on delete cascade,
+    data_enc   bytea not null,
+    expires_at timestamptz not null
+);
+
+-- Sessions we hold with servers that need them, so any node can continue one.
+create table mcp_sessions (
+    scope       text not null,
+    server_id   uuid not null references mcp_servers on delete cascade,
+    session_enc bytea not null,
+    version     text not null,
+    used_at     timestamptz not null default now(),
+    primary key (scope, server_id)
+);
+create index mcp_sessions_used on mcp_sessions (used_at);
+
+-- What all nodes together have used. Periods follow the UTC calendar.
+create table limit_usage (
+    limit_id     uuid not null references limits on delete cascade,
+    window_start timestamptz not null,
+    used         bigint not null,
+    updated_at   timestamptz not null,
+    primary key (limit_id, window_start)
+);
+create index limit_usage_updated on limit_usage (updated_at);
+
+-- Running nodes, so each knows its share of a limit while Postgres cannot be reached.
+create table nodes (
+    id      uuid primary key,
+    seen_at timestamptz not null
+);
+
+-- Who changed what. Names are copied, so entries outlive what they describe.
+create table audit_log (
+    id      uuid primary key,
+    ts      timestamptz not null default now(),
+    org_id  uuid,                                        -- null for the whole install
+    user_id uuid,
+    actor   text not null,
+    action  text not null,
+    target  text not null,
+    details jsonb not null
+);
+create index audit_log_org on audit_log (org_id, id desc);
+
+create function bump_config() returns trigger language plpgsql as $$
+declare v bigint;
+begin
+    update config_version set version = version + 1 returning version into v;
+    perform pg_notify('opnrelai_config', v::text);
+    return null;
+end $$;
+
+create trigger bump after insert or update or delete on providers       for each statement execute function bump_config();
+create trigger bump after insert or update or delete on provider_models for each statement execute function bump_config();
+create trigger bump after insert or update or delete on provider_keys   for each statement execute function bump_config();
+create trigger bump after insert or update or delete on routes          for each statement execute function bump_config();
+create trigger bump after insert or update or delete on route_targets   for each statement execute function bump_config();
+create trigger bump after insert or update or delete on mcp_servers     for each statement execute function bump_config();
+create trigger bump after insert or update or delete on mcp_tools       for each statement execute function bump_config();
+create trigger bump after insert or update or delete on orgs            for each statement execute function bump_config();
+create trigger bump after insert or update or delete on teams           for each statement execute function bump_config();
+create trigger bump after insert or update or delete on org_members     for each statement execute function bump_config();
+create trigger bump after insert or update or delete on limits          for each statement execute function bump_config();
+create trigger bump after insert or update or delete on virtual_keys    for each statement execute function bump_config();
+-- Disabling or deleting a user must also switch off the keys they own.
+create trigger bump after update or delete on users for each statement execute function bump_config();
+
+-- One row per request, in daily partitions so old days can be dropped at once. `ts` is always the
+-- time inside the UUIDv7 `id`, so an id alone is enough to find the right partition.
+create table request_logs (
+    id                 uuid not null,
+    parent_id          uuid,                 -- the script that made this call
+    ts                 timestamptz not null,
+    org_id             uuid not null,
+    team_id            uuid,
+    user_id            uuid,                 -- the owner of a personal key
+    key_id             uuid not null,
+    key_name           text not null,        -- copied, so logs outlive the key
+    api                text not null,
+    requested_model    text not null,
+    provider           text,                 -- null when no provider was reached
+    model              text,
+    status             int not null,
+    error              text,
+    streamed           boolean not null,
+    latency_ms         int not null,
+    ttft_ms            int,
+    input_tokens       bigint,               -- everything read, cached or not
+    cache_read_tokens  bigint,
+    cache_write_tokens bigint,
+    output_tokens      bigint,
+    reasoning_tokens   bigint,               -- part of output_tokens
+    cost_nanos         bigint,               -- billionths of a US dollar; null when the price is unknown
+    attempts           jsonb not null,
+    has_content        boolean not null,
+    primary key (id, ts)
+) partition by range (ts);
+create index request_logs_org on request_logs (org_id, ts desc, id desc);
+create index request_logs_parent on request_logs (parent_id) where parent_id is not null;
+
+create table request_log_bodies (
+    id       uuid not null,
+    ts       timestamptz not null,
+    headers  text,
+    request  text,
+    response text,
+    primary key (id, ts)
+) partition by range (ts);
+
+-- Creates partitions for the coming days and drops those past the retention period.
+create function maintain_logs() returns void language plpgsql as $$
+declare
+    today  date := (now() at time zone 'utc')::date;
+    oldest date;
+    parent text;
+    child  text;
+    d      date;
+begin
+    perform pg_advisory_xact_lock(hashtext('opnrelai_maintain_logs'));
+    select today - log_retention_days into oldest from instance;
+    foreach parent in array array['request_logs', 'request_log_bodies'] loop
+        for d in select generate_series(today - 1, today + 3, interval '1 day')::date loop
+            child := parent || '_' || to_char(d, 'YYYYMMDD');
+            if to_regclass(child) is null then
+                execute format('create table %I partition of %I for values from (%L) to (%L)',
+                    child, parent, d::text || ' 00:00+00', (d + 1)::text || ' 00:00+00');
+            end if;
+        end loop;
+        for child in select c.relname from pg_inherits i join pg_class c on c.oid = i.inhrelid
+                     where i.inhparent = parent::regclass loop
+            if to_date(right(child, 8), 'YYYYMMDD') < oldest then
+                execute format('drop table %I', child);
+            end if;
+        end loop;
+    end loop;
+end $$;

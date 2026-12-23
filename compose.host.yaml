@@ -1,0 +1,14 @@
+# For machines where container networks do not work, such as unprivileged LXC containers:
+#   podman compose -f compose.yaml -f compose.host.yaml up -d
+# Postgres listens on localhost only. Change the port here if 5433 is taken.
+services:
+  postgres:
+    network_mode: host
+    command: ["-c", "port=5433", "-c", "listen_addresses=127.0.0.1"]
+    healthcheck:
+      test: pg_isready -U opnrelai -p 5433 -h 127.0.0.1
+  opnrelai:
+    network_mode: host
+    environment:
+      DATABASE_URL: postgres://opnrelai:${DB_PASSWORD:-opnrelai}@127.0.0.1:5433/opnrelai
+      OPNRELAI_LISTEN: 0.0.0.0:${PORT:-8080}

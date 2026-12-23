@@ -1,0 +1,675 @@
+//! End-to-end tests of the relay and the admin API, with mock providers.
+mod common;
+
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::State,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use common::*;
+use futures_util::StreamExt;
+use http::{HeaderMap, StatusCode};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout},
+};
+
+/// Provider that records what it receives and streams what the test sends it.
+#[derive(Clone, Default)]
+struct Mock {
+    seen: Arc<Mutex<Vec<(String, HeaderMap, Value)>>>,
+    stream: Arc<Mutex<Option<mpsc::Receiver<&'static str>>>>,
+}
+
+impl Mock {
+    async fn start(&self) -> String {
+        async fn chat(State(m): State<Mock>, uri: http::Uri, headers: HeaderMap, body: Bytes) -> Response {
+            m.seen.lock().unwrap().push((uri.to_string(), headers, serde_json::from_slice(&body).unwrap()));
+            let headers =
+                [("content-type", "text/event-stream"), ("set-cookie", "upstream=1"), ("x-ratelimit-remaining", "9")];
+            let Some(rx) = m.stream.lock().unwrap().take() else {
+                return (headers, "data: [DONE]\n\n").into_response();
+            };
+            let chunks = futures_util::stream::unfold(rx, |mut rx| async {
+                rx.recv().await.map(|s| (Ok::<_, std::io::Error>(s), rx))
+            });
+            (headers, Body::from_stream(chunks)).into_response()
+        }
+        let models = || async { Json(json!({ "data": [{ "id": "tiny" }, { "id": "vendor/big" }] })) };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .route("/v1/models", get(models))
+            .with_state(self.clone());
+        format!("{}/v1", serve(app).await)
+    }
+
+    fn last(&self) -> (String, HeaderMap, Value) {
+        self.seen.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn setup_login_and_access_control() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    assert_eq!(n.api("GET", "/status", Value::Null).await.1["setup_done"], false);
+    assert_eq!(n.api("GET", "/providers", Value::Null).await.0, 401);
+    n.setup().await;
+    assert_eq!(n.api("GET", "/providers", Value::Null).await.0, 200);
+    let again = json!({ "email": "evil@example.com", "password": "long enough" });
+    assert_eq!(n.api("POST", "/setup", again).await.0, 409);
+
+    let login = |p: &str| json!({ "email": "ADMIN@example.com", "password": p });
+    assert_eq!(n.api("POST", "/login", login("wrong password")).await.0, 400);
+    assert_eq!(n.api("POST", "/login", login("long enough")).await.0, 200);
+
+    let cross = n
+        .http
+        .post(format!("{}/api/keys", n.url))
+        .header("cookie", &n.cookie)
+        .header("sec-fetch-site", "cross-site")
+        .header("content-type", "application/json")
+        .body(r#"{"name":"x"}"#);
+    assert_eq!(cross.send().await.unwrap().status(), 403);
+
+    assert_eq!(n.api("POST", "/logout", Value::Null).await.0, 204);
+    assert_eq!(n.api("GET", "/providers", Value::Null).await.0, 401, "a logged-out cookie must stop working");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn relays_requests_and_streams() {
+    let (db, mock) = (Db::new().await, Mock::default());
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let created = n.add_provider(&mock.start().await, json!({})).await;
+    assert_eq!(created["provider"]["model_count"], 2);
+    assert!(!created.to_string().contains("stored-key"));
+    let (_, key) = n.add_key().await;
+
+    // Chunks arrive while the provider is still answering.
+    let (tx, rx) = mpsc::channel(1);
+    *mock.stream.lock().unwrap() = Some(rx);
+    tx.send("data: one\n\n").await.unwrap();
+    let res = n.chat(&key, "mock/tiny").header("cookie", "private=1").send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["x-ratelimit-remaining"], "9");
+    assert!(!res.headers().contains_key("set-cookie"));
+    let mut body = res.bytes_stream();
+    assert_eq!(timeout(Duration::from_secs(2), body.next()).await.unwrap().unwrap().unwrap(), "data: one\n\n");
+    // When the client leaves, the provider's stream is closed too.
+    drop(body);
+    timeout(Duration::from_secs(3), tx.closed()).await.expect("upstream request was not cancelled");
+    let log = n.log(1).await;
+    assert_eq!(log["error"], "The client disconnected");
+
+    let (uri, headers, sent) = mock.last();
+    assert_eq!(uri, "/v1/chat/completions?trace=1");
+    assert_eq!(headers["authorization"], "Bearer stored-key");
+    assert!(!headers.contains_key("cookie") && !headers.contains_key("x-opnrelai-key"));
+    let usage = json!({ "include_usage": true });
+    assert_eq!(
+        sent,
+        json!({ "stream_options": usage, "model": "tiny", "stream": true, "unknown_field": { "a": 1.5 } })
+    );
+
+    // A bare name works when a provider lists it, including names with a slash.
+    for (asked, want) in
+        [("tiny", 200), ("vendor/big", 200), ("mock/unlisted", 200), ("nope", 404), ("other/tiny", 404)]
+    {
+        assert_eq!(n.chat(&key, asked).send().await.unwrap().status(), want, "{asked}");
+    }
+    assert_eq!(n.status_for("sk-opn-wrong").await, 401);
+    let huge = n.chat(&key, "tiny").body(vec![b' '; 2 * 1024 * 1024]).send().await.unwrap();
+    assert_eq!(huge.status(), 413);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn forwards_authorization_only_after_confirmation() {
+    let (db, mock) = (Db::new().await, Mock::default());
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let url = mock.start().await;
+    let refused = json!({ "name": "mock", "kind": "custom", "base_url": url, "forward_headers": ["Authorization"] });
+    assert_eq!(n.api("POST", "/providers", refused).await.0, 400);
+    n.add_provider(&url, json!({ "forward_headers": ["Authorization"], "acknowledge_sensitive": true })).await;
+    let (_, key) = n.add_key().await;
+    n.chat(&key, "tiny").header("authorization", "Bearer theirs").send().await.unwrap();
+    assert_eq!(mock.last().1["authorization"], "Bearer theirs");
+    n.chat(&key, "tiny").header("authorization", format!("Bearer {key}")).send().await.unwrap();
+    assert_eq!(mock.last().1["authorization"], "Bearer stored-key");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn nodes_share_changes_and_the_master_key() {
+    let (db, mock) = (Db::new().await, Mock::default());
+    // Starting together must not race on migrations.
+    let (a, b) = tokio::join!(db.node(KEY_A), db.node(KEY_A));
+    let (mut a, b) = (a.unwrap(), b.unwrap());
+    a.setup().await;
+    a.add_provider(&mock.start().await, json!({})).await;
+    let (id, key) = a.add_key().await;
+    assert_eq!(a.status_for(&key).await, 200, "the node that made the change has it at once");
+    b.wait_for_status(&key, 200).await;
+    assert_eq!(a.api("PATCH", &format!("/keys/{id}"), json!({ "enabled": false })).await.0, 200);
+    assert_eq!(a.status_for(&key).await, 401);
+    b.wait_for_status(&key, 401).await;
+
+    let err = db.node(KEY_B).await.err().expect("a different master key must be refused");
+    assert!(err.to_string().contains("master key"), "{err}");
+    db.drop().await;
+}
+
+/// A provider that answers each request with whatever `reply` returns.
+async fn provider(reply: impl Fn(&str, &HeaderMap, Value) -> Response + Clone + Send + Sync + 'static) -> String {
+    let handler = move |uri: http::Uri, headers: HeaderMap, body: Bytes| {
+        let reply = reply.clone();
+        async move {
+            if uri.path().ends_with("/models") {
+                return Json(json!({ "data": [{ "id": "tiny" }] })).into_response();
+            }
+            reply(uri.path(), &headers, serde_json::from_slice(&body).unwrap())
+        }
+    };
+    format!("{}/v1", serve(Router::new().fallback(handler)).await)
+}
+
+fn sse(events: &[Value]) -> Response {
+    let text: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    ([("content-type", "text/event-stream")], text).into_response()
+}
+
+impl Node {
+    async fn named_provider(&self, name: &str, kind: &str, url: &str, keys: &[&str]) -> String {
+        let keys: Vec<_> = keys.iter().map(|k| json!({ "key": k })).collect();
+        let res = self.add_provider(url, json!({ "name": name, "kind": kind, "keys": keys })).await;
+        res["provider"]["id"].as_str().unwrap().into()
+    }
+
+    async fn post(&self, path: &str, headers: &[(&str, &str)], body: Value) -> (StatusCode, String) {
+        let mut req = self.http.post(format!("{}/v1{path}", self.url)).body(body.to_string());
+        for (n, v) in headers {
+            req = req.header(*n, *v);
+        }
+        let res = req.send().await.unwrap();
+        (res.status(), res.text().await.unwrap())
+    }
+}
+
+#[tokio::test]
+async fn falls_back_between_keys_and_providers() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let broken = provider(|_, _, _| StatusCode::INTERNAL_SERVER_ERROR.into_response()).await;
+    let picky = provider(|_, headers, body| {
+        if headers["authorization"] != "Bearer good" {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": { "message": "bad key sk-secret" } })))
+                .into_response();
+        }
+        if body["bad"] == true {
+            let e = json!({ "error": { "message": "too long", "code": "context_length_exceeded" } });
+            return (StatusCode::BAD_REQUEST, Json(e)).into_response();
+        }
+        Json(json!({ "choices": [], "model": body["model"] })).into_response()
+    })
+    .await;
+    let first = n.named_provider("first", "custom", &broken, &["k"]).await;
+    let second = n.named_provider("second", "custom", &picky, &["revoked", "good"]).await;
+    let targets = json!([
+        { "provider_id": first, "model": "a", "tier": 0 },
+        { "provider_id": second, "model": "b", "tier": 1 },
+    ]);
+    assert_eq!(n.api("POST", "/routes", json!({ "name": "smart", "targets": targets })).await.0, 201);
+    let (_, key) = n.add_key().await;
+    let auth = format!("Bearer {key}");
+    let auth = [("authorization", auth.as_str())];
+
+    // The order of the two keys is random, but a rejected one must never reach the client.
+    for _ in 0..6 {
+        let (status, body) = n.post("/chat/completions", &auth, json!({ "model": "smart" })).await;
+        assert_eq!((status.as_u16(), body.contains("\"b\"")), (200, true), "{body}");
+    }
+    let log = n.log(6).await;
+    assert_eq!(
+        (&log["requested_model"], &log["provider"], &log["model"]),
+        (&json!("smart"), &json!("second"), &json!("b"))
+    );
+
+    // The provider's own error comes through whole, and is not retried.
+    let (status, body) = n.post("/chat/completions", &auth, json!({ "model": "second/b", "bad": true })).await;
+    assert_eq!(status, 400);
+    assert!(body.contains("context_length_exceeded"));
+
+    let (status, body) = n.post("/chat/completions", &auth, json!({ "model": "first/a" })).await;
+    assert_eq!(status, 500, "{body}");
+    let log = n.log(8).await;
+    assert_eq!(log["attempts"].as_array().unwrap().len(), 2, "a lone key gets one retry");
+
+    let bad_only = n.named_provider("bad", "custom", &picky, &["revoked"]).await;
+    let (status, body) = n.post("/chat/completions", &auth, json!({ "model": "bad/b" })).await;
+    assert_eq!(status, 502);
+    assert!(!body.contains("sk-secret"), "{body}");
+    assert_eq!(n.api("DELETE", &format!("/providers/{bad_only}"), Value::Null).await.0, 204);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn translates_between_openai_and_anthropic() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let anthropic = provider(|path, headers, body| {
+        assert_eq!(path, "/v1/messages");
+        assert_eq!(headers["x-api-key"], "ant");
+        assert_eq!(headers["anthropic-version"], "2023-06-01");
+        assert!(!headers.contains_key("authorization"));
+        let usage = json!({ "input_tokens": 1000, "cache_read_input_tokens": 9000, "output_tokens": 100 });
+        if body["stream"] != true {
+            return Json(json!({ "id": "m", "content": [{ "type": "text", "text": "Hello" }], "stop_reason": "end_turn", "usage": usage })).into_response();
+        }
+        sse(&[
+            json!({ "type": "message_start", "message": { "id": "m", "role": "assistant", "content": [], "usage": usage } }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Hello" } }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 100 } }),
+            json!({ "type": "message_stop" }),
+        ])
+    })
+    .await;
+    let openai = provider(|path, _, body| {
+        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(body["messages"], json!([{ "role": "user", "content": "Hi" }]));
+        sse(&[
+            json!({ "id": "c", "choices": [{ "index": 0, "delta": { "content": "Hey" }, "finish_reason": null }] }),
+            json!({ "id": "c", "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }),
+            json!({ "id": "c", "choices": [], "usage": { "prompt_tokens": 7, "completion_tokens": 2 } }),
+        ])
+    })
+    .await;
+    n.named_provider("ant", "anthropic", &anthropic, &["ant"]).await;
+    n.named_provider("local", "custom", &openai, &[]).await;
+    let (_, key) = n.add_key().await;
+    let bearer = format!("Bearer {key}");
+    let ask = |model: &str, stream: bool| json!({ "model": model, "stream": stream, "max_tokens": 50, "messages": [{ "role": "user", "content": "Hi" }] });
+
+    // OpenAI client, Anthropic model.
+    let auth = [("authorization", bearer.as_str())];
+    let (status, body) = n.post("/chat/completions", &auth, ask("ant/claude-haiku-4-5", false)).await;
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((status.as_u16(), &body["choices"][0]["message"]["content"]), (200, &json!("Hello")));
+    let log = n.log(1).await;
+    // 1000 at $1, 9000 at $0.10 and 100 at $5 per million.
+    assert_eq!((&log["input_tokens"], &log["cost_nanos"]), (&json!(10_000), &json!(2_400_000)));
+    let (_, body) = n.post("/chat/completions", &auth, ask("ant/claude-haiku-4-5", true)).await;
+    assert!(body.contains(r#""content":"Hello""#) && body.ends_with("data: [DONE]\n\n"), "{body}");
+    assert!(!body.contains("prompt_tokens"), "the client did not ask for usage");
+    let log = n.log(2).await;
+    assert_eq!((&log["cost_nanos"], &log["error"], &log["streamed"]), (&json!(2_400_000), &Value::Null, &json!(true)));
+
+    // Anthropic client, OpenAI-compatible model.
+    let auth = [("x-api-key", key.as_str()), ("anthropic-version", "2023-06-01")];
+    let (_, body) = n.post("/messages", &auth, ask("local/tiny", true)).await;
+    assert!(body.contains("event: content_block_delta") && body.contains("event: message_stop"), "{body}");
+    let log = n.log(3).await;
+    assert_eq!((&log["output_tokens"], &log["cost_nanos"]), (&json!(2), &Value::Null), "no price is known for it");
+
+    let (status, body) = n.post("/messages", &[("x-api-key", "sk-opn-wrong")], ask("local/tiny", true)).await;
+    assert_eq!(status, 401);
+    assert!(body.starts_with(r#"{"type":"error","error":{"type":"authentication_error""#), "{body}");
+    let (status, _) = n.post("/responses", &[("x-api-key", key.as_str())], json!({ "model": "ant/x" })).await;
+    assert_eq!(status, 400);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn logs_content_only_when_switched_on() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let url = provider(|_, _, body| {
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        sse(&[
+            json!({ "id": "c", "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "Sec" }, "finish_reason": null }], "usage": null }),
+            json!({ "id": "c", "choices": [{ "index": 0, "delta": { "content": "ret" }, "finish_reason": "stop" }], "usage": null }),
+            json!({ "id": "c", "choices": [], "usage": { "prompt_tokens": 1_000_000, "completion_tokens": 0 } }),
+        ])
+    })
+    .await;
+    let id = n.named_provider("local", "custom", &url, &[]).await;
+    let price = json!({ "model": "tiny", "price": { "input": 3.0, "output": 1.0 } });
+    assert_eq!(n.api("PUT", &format!("/providers/{id}/models"), price).await.0, 204);
+    let (_, key) = n.add_key().await;
+    let headers = [("x-opnrelai-key", key.as_str()), ("x-team", "blue"), ("cookie", "private")];
+    let ask = json!({ "model": "tiny", "stream": true, "messages": [{ "role": "user", "content": "Classified" }] });
+
+    let (_, body) = n.post("/chat/completions", &headers, ask.clone()).await;
+    assert!(!body.contains("1000000"), "the usage chunk we asked for stays hidden: {body}");
+    let log = n.log(1).await;
+    assert_eq!(log["cost_nanos"], 3_000_000_000_i64);
+    assert_eq!((&log["request"], &log["response"], &log["headers"]), (&Value::Null, &Value::Null, &Value::Null));
+
+    assert_eq!(n.api("PATCH", "/settings", json!({ "log_content": true, "log_headers": true })).await.0, 200);
+    n.post("/chat/completions", &headers, ask).await;
+    let log = n.log(2).await;
+    assert!(log["request"].as_str().unwrap().contains("Classified"));
+    let response: Value = serde_json::from_str(log["response"].as_str().unwrap()).unwrap();
+    assert_eq!(response["choices"][0]["message"], json!({ "role": "assistant", "content": "Secret" }));
+    let logged = log["headers"].as_str().unwrap();
+    assert!(logged.contains("blue") && !logged.contains("private") && !logged.contains(&key), "{logged}");
+
+    for range in ["1h", "24h", "7d", "30d"] {
+        let (status, stats) = n.api("GET", &format!("/stats?range={range}&tz=America/New_York"), Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            (&stats["totals"]["requests"], &stats["totals"]["cost_nanos"]),
+            (&json!(2), &json!(6_000_000_000_i64))
+        );
+        let series = stats["series"].as_array().unwrap();
+        assert_eq!(
+            series.len(),
+            match range {
+                "1h" => 12,
+                "24h" => 24,
+                "7d" => 7,
+                _ => 30,
+            }
+        );
+        assert_eq!(
+            series.last().unwrap()["requests"].as_i64().unwrap()
+                + series[series.len() - 2]["requests"].as_i64().unwrap(),
+            2
+        );
+        assert_eq!(stats["models"][0]["name"], "local/tiny");
+    }
+    let filtered = n.api("GET", "/logs?q=TIN&status=error", Value::Null).await.1;
+    assert_eq!(filtered["logs"], json!([]));
+    let page = n.api("GET", &format!("/logs?before={}", log["id"].as_str().unwrap()), Value::Null).await.1;
+    assert_eq!(page["logs"].as_array().unwrap().len(), 1);
+    db.drop().await;
+}
+
+/// Answers every chat with 1000 input tokens and no output.
+async fn thousand_tokens() -> String {
+    provider(|_, _, _| {
+        Json(json!({ "choices": [], "usage": { "prompt_tokens": 1000, "completion_tokens": 0 } })).into_response()
+    })
+    .await
+}
+
+impl Node {
+    async fn ask(&self, key: &str, model: &str) -> u16 {
+        self.post("/chat/completions", &[("x-opnrelai-key", key)], json!({ "model": model })).await.0.as_u16()
+    }
+}
+
+#[tokio::test]
+async fn each_level_narrows_the_models_below_it() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let url = thousand_tokens().await;
+    let (a, b) = (n.named_provider("a", "custom", &url, &[]).await, n.named_provider("b", "custom", &url, &[]).await);
+    let targets = json!([{ "provider_id": a, "model": "x", "tier": 0 }, { "provider_id": b, "model": "x", "tier": 1 }]);
+    n.ok("POST", "/routes", json!({ "name": "both", "targets": targets })).await;
+    let team = n.ok("POST", "/teams", json!({ "name": "Support" })).await["id"].as_str().unwrap().to_string();
+    let made = n.ok("POST", "/keys", json!({ "name": "k", "team_id": team, "models": ["b/*", "a/tiny"] })).await;
+    let key = made["secret"].as_str().unwrap();
+    for (model, want) in [("a/tiny", 200), ("a/other", 403), ("b/other", 200), ("both", 200), ("c/x", 404)] {
+        assert_eq!(n.ask(key, model).await, want, "{model}");
+    }
+    assert_eq!(n.log(5).await["error"], "No provider offers the model `c/x`");
+
+    n.ok("PATCH", &format!("/teams/{team}"), json!({ "models": ["b/*"] })).await;
+    // A bare name finds the provider that is allowed, though the other one is older.
+    for (model, want) in [("a/tiny", 403), ("tiny", 200), ("b/other", 200), ("both", 200)] {
+        assert_eq!(n.ask(key, model).await, want, "{model}");
+    }
+    let list = n.http.get(format!("{}/v1/models", n.url)).header("x-opnrelai-key", key).send().await.unwrap();
+    let list: Value = serde_json::from_slice(&list.bytes().await.unwrap()).unwrap();
+    let ids: Vec<_> = list["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["both", "b/tiny"]);
+
+    n.ok("PATCH", &format!("/teams/{team}"), json!({ "models": [] })).await;
+    assert_eq!(n.ask(key, "b/other").await, 403, "an empty list allows nothing");
+    n.ok("PATCH", &format!("/teams/{team}"), json!({ "models": null })).await;
+    assert_eq!(n.ask(key, "a/tiny").await, 200);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn budgets_and_rate_limits_hold_across_nodes() {
+    let db = Db::new().await;
+    let (a, b) = tokio::join!(db.node(KEY_A), db.node(KEY_A));
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    a.setup().await;
+    b.cookie = a.cookie.clone();
+    let p = a.named_provider("p", "custom", &thousand_tokens().await, &[]).await;
+    // $1 per request.
+    let price = json!({ "model": "m", "price": { "input": 1000.0, "output": 0.0 } });
+    a.ok("PUT", &format!("/providers/{p}/models"), price).await;
+    let org = a.ok("GET", "/orgs", Value::Null).await[0]["id"].as_str().unwrap().to_string();
+    let limit = |metric: &str, amount: i64, strict: bool| json!({ "metric": metric, "period": "month", "amount": amount, "strict": strict });
+
+    // The org's budget holds for a key without limits of its own, on both nodes.
+    a.ok("PATCH", &format!("/orgs/{org}"), json!({ "limits": [limit("cost", 3_000_000_000, false)] })).await;
+    let (_, key) = a.add_key().await;
+    for _ in 0..3 {
+        assert_eq!(a.ask(&key, "p/m").await, 200);
+    }
+    let (status, body) = a.post("/chat/completions", &[("x-opnrelai-key", &key)], json!({ "model": "p/m" })).await;
+    assert_eq!(status, 429);
+    assert!(
+        body.contains("insufficient_quota") && body.contains("organization Default") && body.contains("$3"),
+        "{body}"
+    );
+    timeout(Duration::from_secs(3), async {
+        while b.ask(&key, "p/m").await != 429 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the other node never learned that the budget is spent");
+    // Raising it keeps what was used.
+    a.ok("PATCH", &format!("/orgs/{org}"), json!({ "limits": [limit("cost", 100_000_000_000, false)] })).await;
+    assert!(a.ok("GET", "/orgs", Value::Null).await[0]["limits"][0]["used"].as_i64().unwrap() >= 3_000_000_000);
+    assert_eq!(a.ask(&key, "p/m").await, 200);
+
+    // A strict limit is exact however the requests are spread.
+    let made = a.ok("POST", "/keys", json!({ "name": "s", "limits": [limit("requests", 10, true)] })).await;
+    let strict = made["secret"].as_str().unwrap().to_string();
+    b.wait_for_status("sk-opn-wrong", 401).await;
+    timeout(Duration::from_secs(3), async {
+        while b
+            .http
+            .get(format!("{}/v1/models", b.url))
+            .header("x-opnrelai-key", &strict)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            != 200
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let results = futures_util::future::join_all(
+        (0..40).map(|i| if i % 2 == 0 { a.ask(&strict, "p/m") } else { b.ask(&strict, "p/m") }),
+    )
+    .await;
+    assert_eq!(results.iter().filter(|s| **s == 200).count(), 10, "{results:?}");
+
+    let made = a.ok("POST", "/keys", json!({ "name": "t", "limits": [limit("tokens", 2000, false)] })).await;
+    let tokens = made["secret"].as_str().unwrap();
+    let results = [a.ask(tokens, "p/m").await, a.ask(tokens, "p/m").await, a.ask(tokens, "p/m").await];
+    assert_eq!(results, [200, 200, 429]);
+    let bad = json!({ "name": "z", "limits": [limit("tokens", 0, false)] });
+    assert_eq!(a.api("POST", "/keys", bad).await.0, 400);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn people_only_reach_what_their_role_allows() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    n.named_provider("p", "custom", &thousand_tokens().await, &[]).await;
+    n.ok("PATCH", "/settings", json!({ "log_content": true })).await;
+    let team = n.ok("POST", "/teams", json!({ "name": "Support" })).await["id"].as_str().unwrap().to_string();
+    let (ann, ann_id) = n.person("ann@example.com", "", json!({})).await;
+    let (bob, bob_id) = n.person("bob@example.com", "", json!({})).await;
+    let status = |n: &Node, method: &'static str, path: String, body: Value| {
+        let n = Node { url: n.url.clone(), http: n.http.clone(), cookie: n.cookie.clone() };
+        async move { n.api(method, &path, body).await.0.as_u16() }
+    };
+
+    // An ordinary member has their own keys and logs, and nothing else.
+    for path in ["/providers", "/routes", "/orgs", "/users", "/members", "/audit"] {
+        assert_eq!(status(&ann, "GET", path.into(), Value::Null).await, 403, "{path}");
+    }
+    assert_eq!(status(&ann, "POST", "/keys".into(), json!({ "name": "shared" })).await, 403);
+    let capped = json!({ "name": "mine", "personal": true, "limits": [{ "metric": "requests", "period": "month", "amount": 5 }] });
+    let own = ann.ok("POST", "/keys", capped).await;
+    let (own_id, own) = (own["key"]["id"].as_str().unwrap(), own["secret"].as_str().unwrap());
+    assert_eq!(status(&ann, "PATCH", format!("/keys/{own_id}"), json!({ "limits": [] })).await, 403);
+    assert_eq!(n.ask(own, "p/m").await, 200);
+    let (_, org_key) = n.add_key().await;
+    assert_eq!(n.ask(&org_key, "p/m").await, 200);
+    let other = n.log(2).await["id"].as_str().unwrap().to_string();
+    assert_eq!(status(&ann, "GET", format!("/logs/{other}"), Value::Null).await, 404);
+    let seen = ann.log(1).await;
+    assert_eq!((&seen["key_name"], seen["request"].is_string()), (&json!("mine"), true));
+    assert_eq!(ann.ok("GET", "/stats", Value::Null).await["totals"]["requests"], 1);
+    assert_eq!(ann.ok("GET", "/keys", Value::Null).await.as_array().unwrap().len(), 1);
+
+    // A team admin runs their team, but cannot raise its limits.
+    n.ok("PUT", &format!("/teams/{team}/members/{ann_id}"), json!({ "role": "admin" })).await;
+    ann.ok("PUT", &format!("/teams/{team}/members/{bob_id}"), json!({ "role": "member" })).await;
+    ann.ok("POST", "/keys", json!({ "name": "team", "team_id": team })).await;
+    assert_eq!(status(&ann, "PATCH", format!("/teams/{team}"), json!({ "limits": [] })).await, 403);
+    assert_eq!(status(&bob, "PUT", format!("/teams/{team}/members/{bob_id}"), json!({ "role": "admin" })).await, 403);
+    let bobs = bob.ok("POST", "/keys", json!({ "name": "bob", "personal": true, "team_id": team })).await;
+    let bobs = bobs["secret"].as_str().unwrap();
+    assert_eq!(n.ask(bobs, "p/m").await, 200);
+
+    // A custom role adds some permissions, and cannot be used to gain others.
+    let role = |name: &str, p: &[&str]| json!({ "name": name, "permissions": p });
+    let hr = n.ok("POST", "/roles", role("HR", &["people", "logs"])).await["id"].clone();
+    let auditor = n.ok("POST", "/roles", role("Auditor", &["audit"])).await["id"].clone();
+    let (eve, eve_id) = n.person("eve@example.com", "", json!({ "role_id": hr })).await;
+    let admin_id = n.ok("GET", "/users", Value::Null).await[0]["id"].as_str().unwrap().to_string();
+    for (method, path, body) in [
+        ("PATCH", format!("/members/{eve_id}"), json!({ "role": "admin" })),
+        ("PATCH", format!("/members/{eve_id}"), json!({ "role": "member", "role_id": auditor })),
+        ("PATCH", format!("/members/{admin_id}"), json!({ "role": "member" })),
+        ("DELETE", format!("/members/{admin_id}"), Value::Null),
+        ("POST", format!("/members/{admin_id}/invite"), Value::Null),
+        ("POST", format!("/members/{ann_id}/invite"), Value::Null),
+        ("PUT", format!("/teams/{team}/members/{eve_id}"), json!({ "role": "admin" })),
+        ("DELETE", format!("/teams/{team}/members/{ann_id}"), Value::Null),
+        ("PATCH", format!("/users/{eve_id}"), json!({ "is_admin": true })),
+        ("POST", "/members".into(), json!({ "email": "x@example.com", "role": "admin" })),
+    ] {
+        assert_eq!(status(&eve, method, path.clone(), body).await, 403, "{method} {path}");
+    }
+    let hidden = eve.ok("GET", &format!("/logs/{other}"), Value::Null).await;
+    assert_eq!((&hidden["request"], &hidden["hidden"]), (&Value::Null, &json!(true)));
+
+    // Leaving takes the person's keys along, and the install always keeps an administrator.
+    eve.ok("DELETE", &format!("/members/{bob_id}"), Value::Null).await;
+    assert_eq!(n.ask(bobs, "p/m").await, 401);
+    assert_eq!(status(&bob, "GET", "/keys".into(), Value::Null).await, 403);
+    assert_eq!(status(&n, "DELETE", format!("/users/{admin_id}"), Value::Null).await, 400);
+    n.ok("PATCH", &format!("/users/{ann_id}"), json!({ "disabled": true })).await;
+    assert_eq!(n.ask(own, "p/m").await, 401);
+    assert_eq!(status(&ann, "GET", "/keys".into(), Value::Null).await, 401);
+
+    let audit = n.ok("GET", "/audit?q=bob@", Value::Null).await;
+    let actions: Vec<_> = audit["entries"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["person.remove", "key.create", "user.password", "person.add"]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn orgs_are_kept_apart() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let url = thousand_tokens().await;
+    let second = n.ok("POST", "/orgs", json!({ "name": "Second" })).await["id"].as_str().unwrap().to_string();
+    let q = format!("?org={second}");
+    let own = n.add_provider(&url, json!({ "name": "own", "org_id": second })).await["provider"]["id"].clone();
+    let target = json!([{ "provider_id": own, "model": "m", "tier": 0 }]);
+    let leak = json!({ "name": "leak", "targets": target });
+    assert_eq!(n.api("POST", "/routes", leak).await.0, 400, "a shared route cannot use one org's provider");
+
+    let made = n.ok("POST", &format!("/keys{q}"), json!({ "name": "theirs" })).await;
+    let theirs = made["secret"].as_str().unwrap();
+    let (_, ours) = n.add_key().await;
+    assert_eq!((n.ask(theirs, "own/m").await, n.ask(&ours, "own/m").await), (200, 404));
+    n.log(1).await;
+    assert_eq!(n.ok("GET", &format!("/stats{q}"), Value::Null).await["totals"]["requests"], 1);
+
+    let (ann, _) = n.person("ann@example.com", &q, json!({ "role": "admin" })).await;
+    let first = n.ok("GET", "/orgs", Value::Null).await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(ann.ok("GET", "/keys", Value::Null).await[0]["name"], "theirs", "their own org is the default");
+    assert_eq!(ann.api("GET", &format!("/keys?org={first}"), Value::Null).await.0, 403);
+    let key = n.ok("GET", "/keys", Value::Null).await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(ann.api("DELETE", &format!("/keys/{key}"), Value::Null).await.0, 404);
+    let team = n.ok("POST", "/teams", json!({ "name": "First team" })).await["id"].clone();
+    assert_eq!(ann.api("POST", "/keys", json!({ "name": "x", "team_id": team })).await.0, 400);
+    assert_eq!(ann.api("PATCH", "/settings", json!({ "log_retention_days": 1 })).await.0, 403);
+    assert_eq!(ann.api("PATCH", &format!("/orgs/{second}"), json!({ "limits": [] })).await.0, 403);
+
+    n.ok("DELETE", &format!("/orgs/{second}"), Value::Null).await;
+    assert_eq!(n.ask(theirs, "own/m").await, 401);
+    assert_eq!(n.api("DELETE", &format!("/orgs/{first}"), Value::Null).await.0, 400);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn old_records_are_cleaned_up() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let mut c = sqlx::PgPool::connect(&db.url).await.unwrap().acquire().await.unwrap();
+    // One old and one current record of everything that is only kept for a while.
+    sqlx::raw_sql(
+        "create table ids as select (select id from users) as u, (select id from orgs) as o, gen_random_uuid() as s;
+         insert into mcp_servers (id, name, url, auth) select s, 'x', 'http://x', 'none' from ids;
+         insert into sessions (token_hash, user_id, expires_at)
+            select t.h::bytea, u, now() + t.i from ids, (values ('a', interval '-1 day'), ('b', '1 day')) t (h, i);
+         insert into nodes (id, seen_at) select gen_random_uuid(), now() - i from unnest(array[interval '2 hours', '0']) i;
+         insert into mcp_logins (state_hash, server_id, user_id, data_enc, expires_at)
+            select t.h::bytea, s, u, '', now() + t.i from ids, (values ('a', interval '-1 day'), ('b', '1 day')) t (h, i);
+         insert into mcp_sessions (scope, server_id, session_enc, version, used_at)
+            select t.h, s, '', '', now() + t.i from ids, (values ('a', interval '-2 days'), ('b', '0')) t (h, i);",
+    )
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    let count = "select (select count(*) from sessions where token_hash in ('a', 'b')) || ' '
+        || (select count(*) from nodes where seen_at < now() - interval '1 hour') || ' '
+        || (select count(*) from mcp_logins) || ' ' || (select count(*) from mcp_sessions)";
+    // Every node cleans up when it starts.
+    db.node(KEY_A).await.unwrap();
+    let done = timeout(Duration::from_secs(5), async {
+        while sqlx::query_scalar::<_, String>(count).fetch_one(&mut *c).await.unwrap() != "1 0 1 1" {
+            sleep(Duration::from_millis(20)).await;
+        }
+    });
+    done.await.expect("old records are still there");
+    db.drop().await;
+}
