@@ -1,15 +1,11 @@
 <script lang="ts">
-	import { api, message, share, type Model, type OrgRef, type Provider, type Route } from '#lib/api.ts';
+	import { api, message, share, type Model, type Place, type Provider, type Route, type UsedBy } from '#lib/api.ts';
 	import Modal from '#lib/components/Modal.svelte';
-	import OrgSelect from '#lib/components/OrgSelect.svelte';
+	import UsedByEdit from '#lib/components/UsedBy.svelte';
 	import Select from '#lib/components/Select.svelte';
 	import { Plus, X } from '@lucide/svelte';
-	let { route, providers: all, orgs, onclose, onsaved }: { route: Route | null; orgs: OrgRef[]; providers: Provider[]; onclose: () => void; onsaved: () => void } = $props();
+	let { route, providers, places, limited, onclose, onsaved }: { route: Route | null; places: Place[]; limited: boolean; providers: Provider[]; onclose: () => void; onsaved: () => void } = $props();
 
-	// svelte-ignore state_referenced_locally
-	let orgId = $state<string | null>(route?.org_id ?? null);
-	// A route shared by every org cannot lead to a provider that belongs to one.
-	const providers = $derived(all.filter((p) => !p.org_id || p.org_id === orgId));
 	type Row = { id: number; provider_id: string; model: string; weight: number };
 	let next = 0;
 	// svelte-ignore state_referenced_locally
@@ -20,6 +16,8 @@
 	// svelte-ignore state_referenced_locally
 	const start = route;
 	let name = $state(start?.name ?? '');
+	// svelte-ignore state_referenced_locally
+	let usedBy = $state<UsedBy>(start ? { ...start.used_by, places: [...start.used_by.places] } : limited ? { everyone: false, places: [{ org_id: places[0].id, team_id: null }] } : { everyone: true, places: [] });
 	let steps = $state<{ id: number; rows: Row[] }[]>(
 		start
 			? [...new Set(start.targets.map((t) => t.tier))].map((tier) => ({
@@ -40,6 +38,7 @@
 		}
 	});
 
+	const partial = $derived(steps.some((s) => s.rows.some((r) => providers.some((p) => p.id === r.provider_id && !p.used_by.everyone))));
 	const total = (rows: Row[]) => rows.reduce((n, r) => n + (r.weight || 0), 0);
 	function remove(step: number, row: number) {
 		steps[step].rows.splice(row, 1);
@@ -47,7 +46,7 @@
 	}
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
-		// The one chosen may belong to another organization than the route does now.
+		// The one chosen may have been deleted.
 		if (steps.some((s) => s.rows.some((r) => !providers.some((p) => p.id === r.provider_id)))) {
 			error = 'Choose a provider for each model.';
 			return;
@@ -56,7 +55,7 @@
 		error = '';
 		const targets = steps.flatMap((s, tier) => s.rows.map(({ provider_id, model, weight }) => ({ provider_id, model, weight, tier })));
 		try {
-			await api(start ? `/routes/${start.id}` : '/routes', start ? 'PUT' : 'POST', { name, targets, org_id: orgId });
+			await api(start ? `/routes/${start.id}` : '/routes', start ? 'PUT' : 'POST', { name, targets, used_by: usedBy });
 			onsaved();
 		} catch (err) {
 			error = message(err);
@@ -72,9 +71,10 @@
 			<input id="r-name" class="field" required maxlength="200" pattern="\S+" title="No spaces" placeholder="fast" aria-describedby="r-hint" bind:value={name} />
 			<p class="hint" id="r-hint">Apps ask for this name. If it matches a provider's model, the route wins.</p>
 		</div>
-		{#if !start && orgs.length > 1}
-			<div><label class="label" for="org">Used by</label><OrgSelect id="org" {orgs} value={orgId} onchange={(v) => (orgId = v)} /></div>
-		{/if}
+		<div>
+			<UsedByEdit {places} {limited} bind:value={usedBy} />
+			{#if partial}<p class="hint">Some providers here are only for some people. People only get answers from those they may use, and the others are skipped.</p>{/if}
+		</div>
 		{#each steps as step, s (step.id)}
 			<fieldset class="rounded-md border border-line p-3">
 				<legend class="px-1 font-medium">{s === 0 ? 'Try first' : 'If that fails'}</legend>

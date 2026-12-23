@@ -317,12 +317,12 @@ async fn accounts_cannot_be_taken_over() {
     let who = |sub: &str, email: &str, verified: bool| {
         idp.says(json!({ "sub": sub, "email": email, "email_verified": verified, "groups": ["staff"] }));
     };
-    // An address nobody checked, or that of an install administrator.
+    // An address nobody checked, or that of a global admin.
     n.ok("POST", "/members", json!({ "email": "ada@example.com", "role": "admin" })).await;
     who("1", "ada@example.com", false);
     refused(&n, &idp, &id, "has checked your email address").await;
     who("1", "admin@example.com", true);
-    refused(&n, &idp, &id, "install administrator").await;
+    refused(&n, &idp, &id, "global admin").await;
     // Someone new who was given an old address.
     who("1", "ada@example.com", true);
     let ada = enter(&n, &idp, &id).await;
@@ -359,6 +359,66 @@ async fn accounts_cannot_be_taken_over() {
 
     n.ok("PATCH", &format!("/users/{user}"), json!({ "disabled": true })).await;
     refused(&n, &idp, &id, "switched off").await;
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn groups_make_install_admins() {
+    let db = Db::new().await;
+    let (n, idp, id, org, _) = ready(&db).await;
+    let root = json!({ "group_name": "root", "org_id": null, "team_id": null, "role": "admin" });
+    let staff = json!({ "group_name": "staff", "org_id": org, "team_id": null, "role": "member" });
+    let path = format!("/sso/{id}");
+    for (field, value) in [("group_name", json!("*")), ("group_name", json!("ro*")), ("role", json!("member"))] {
+        let mut bad = root.clone();
+        bad[field] = value;
+        assert_eq!(n.api("PUT", &path, idp.connection(json!([bad]))).await.0, 400, "{bad}");
+    }
+    n.ok("PUT", &path, idp.connection(json!([root, staff]))).await;
+    let says =
+        |sub: &str, email: &str, groups: Value| idp.says(json!({ "sub": sub, "email": email, "groups": groups }));
+    let user = async |email: &str| {
+        let all = n.ok("GET", "/users", Value::Null).await;
+        all.as_array().unwrap().iter().find(|u| u["email"] == email).cloned().unwrap()
+    };
+    let state = |u: &Value| (u["is_admin"].as_bool().unwrap(), u["admin_sso"].as_str().map(str::to_owned));
+
+    // Without a place in any org, and gone again with the group.
+    says("1", "ada@example.com", json!(["root"]));
+    let ada = enter(&n, &idp, &id).await;
+    assert_eq!(state(&user("ada@example.com").await), (true, Some("Company".into())));
+    ada.ok("GET", "/users", Value::Null).await;
+    says("1", "ada@example.com", json!(["staff"]));
+    enter(&n, &idp, &id).await;
+    assert_eq!(state(&user("ada@example.com").await), (false, None));
+    assert_eq!(ada.api("GET", "/users", Value::Null).await.0, 403, "sessions from before lose it too");
+
+    // Made one by hand, no group takes it away.
+    let ada_id = user("ada@example.com").await["id"].as_str().unwrap().to_owned();
+    n.ok("PATCH", &format!("/users/{ada_id}"), json!({ "is_admin": true })).await;
+    enter(&n, &idp, &id).await;
+    assert_eq!(state(&user("ada@example.com").await), (true, None));
+
+    // Existing administrators are matched by address, but only for someone the rule makes one anyway.
+    says("9", "admin@example.com", json!(["staff"]));
+    refused(&n, &idp, &id, "global admin").await;
+    idp.says(json!({ "sub": "9", "email": "admin@example.com", "email_verified": false, "groups": ["root"] }));
+    refused(&n, &idp, &id, "has checked your email address").await;
+    says("9", "admin@example.com", json!(["root"]));
+    enter(&n, &idp, &id).await;
+    assert_eq!(state(&user("admin@example.com").await), (true, None), "still by hand");
+
+    // The last one stays, or nobody could get in.
+    says("3", "cy@example.com", json!(["root"]));
+    let cy = enter(&n, &idp, &id).await;
+    let admin = user("admin@example.com").await["id"].as_str().unwrap().to_owned();
+    cy.ok("PATCH", &format!("/users/{admin}"), json!({ "is_admin": false })).await;
+    cy.ok("PATCH", &format!("/users/{ada_id}"), json!({ "is_admin": false })).await;
+    says("3", "cy@example.com", json!(["staff"]));
+    enter(&n, &idp, &id).await;
+    cy.ok("GET", "/users", Value::Null).await;
+    let audit = cy.ok("GET", "/audit?q=user.update", Value::Null).await.to_string();
+    assert!(audit.contains("sign_in") && audit.contains("Company"), "{audit}");
     db.drop().await;
 }
 
@@ -479,7 +539,7 @@ async fn connections_are_set_up_and_tried_out() {
     ask["sample"] = "nonsense".into();
     assert_eq!(n.api("POST", "/sso/try", ask).await.0, 400);
 
-    // Only install administrators see any of this.
+    // Only global admins see any of this.
     let (ada, _) = n.person("ada@example.com", "", json!({ "role": "admin" })).await;
     for (method, path) in
         [("GET", "/sso".to_owned()), ("PUT", format!("/sso/{id}")), ("GET", format!("/sso/{id}/sample"))]
@@ -518,7 +578,7 @@ async fn teams_are_made_from_groups() {
     let result = n.ok("POST", "/sso/try", ask).await;
     assert_eq!(result["places"]["new_teams"], json!([{ "org_id": org, "name": "ai-lab", "role": "member" }]));
     idp.says(json!({ "sub": "x", "email": "admin@example.com", "groups": ["ai-lab"] }));
-    refused(&n, &idp, &id, "install administrator").await;
+    refused(&n, &idp, &id, "global admin").await;
     assert_eq!(names(&teams().await), ["Engineering:0"]);
 
     // The next person of a new group joins the same team.

@@ -16,7 +16,7 @@
   -H "Content-Type: application/json" \\
   -d '{"model": "${model}", "messages": [{"role": "user", "content": "Hello"}]}'`);
 	const steps = $derived([
-		// Only install administrators manage providers.
+		// Not everyone manages providers.
 		...(data.providers ? [{ done: data.providers.length > 0, title: 'Add a provider', text: 'OpenAI, Anthropic, OpenRouter, or any endpoint that speaks the OpenAI API.', href: '/providers', action: 'Add provider' }] : []),
 		{ done: data.keys.length > 0, title: 'Create a virtual key', text: 'Apps use it instead of your provider key.', href: '/keys', action: 'Create key' }
 	]);

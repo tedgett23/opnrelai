@@ -1,7 +1,7 @@
 import { error, isHttpError } from '@sveltejs/kit';
 
 export type User = { id: string; email: string; name: string; is_admin: boolean };
-export type Perm = 'keys' | 'people' | 'limits' | 'logs' | 'content' | 'settings' | 'audit';
+export type Perm = 'keys' | 'people' | 'limits' | 'logs' | 'content' | 'settings' | 'audit' | 'services';
 export type OrgRef = { id: string; name: string; member: boolean; permissions: Perm[] };
 export type Status = {
 	setup_done: boolean;
@@ -39,9 +39,10 @@ export type Person = Access & {
 	role_name: string | null;
 	teams: string[];
 };
-export type Account = { id: string; email: string; name: string; is_admin: boolean; disabled: boolean; pending: boolean; orgs: string[]; sso: string[] };
+export type Account = { id: string; email: string; name: string; is_admin: boolean; disabled: boolean; pending: boolean; orgs: string[]; sso: string[]; /** What made them a global admin, if not a person. */ admin_sso: string | null };
 export type OwnAccount = { has_password: boolean; sso: { id: string; name: string; linked: boolean }[] };
-export type SsoRule = { group_name: string; org_id: string; team_id: string | null; role: Role; role_id: string | null; team_from_group: boolean };
+/** Without an organization, a rule makes global admins. */
+export type SsoRule = { group_name: string; org_id: string | null; team_id: string | null; role: Role; role_id: string | null; team_from_group: boolean };
 export type Sso = {
 	id: string;
 	name: string;
@@ -57,14 +58,15 @@ export type Sso = {
 	rules: SsoRule[];
 	people: number;
 };
-export type SsoOrg = { id: string; name: string; teams: { id: string; name: string }[] };
-export type SsoSettings = { connections: Sso[]; orgs: SsoOrg[] };
+/** An organization with its teams. */
+export type Place = { id: string; name: string; teams: { id: string; name: string }[] };
+export type SsoSettings = { connections: Sso[]; orgs: Place[] };
 /** What a set of rules would do for someone. */
 export type SsoResult = {
 	groups: string[];
 	/** Whether the claim was there at all. */
 	found: boolean;
-	places: { orgs: { org_id: string; role: Role; role_id: string | null }[]; teams: { org_id: string; team_id: string; role: Role }[]; new_teams: { org_id: string; name: string; role: Role }[] };
+	places: { install: boolean; orgs: { org_id: string; role: Role; role_id: string | null }[]; teams: { org_id: string; team_id: string; role: Role }[]; new_teams: { org_id: string; name: string; role: Role }[] };
 	problems: string[];
 };
 export type CustomRole = { id: string; name: string; permissions: Perm[]; people: number };
@@ -72,9 +74,12 @@ export type AuditEntry = { id: string; ts: string; actor: string; action: string
 export type Kind =
 	| 'openai' | 'anthropic' | 'gemini' | 'azure' | 'bedrock' | 'openrouter' | 'groq' | 'mistral'
 	| 'deepseek' | 'xai' | 'together' | 'fireworks' | 'deepinfra' | 'cerebras' | 'ollama' | 'custom';
-export type Provider = {
+/** Who something is for. A place without a team is the whole organization. */
+export type UsedBy = { everyone: boolean; places: { org_id: string; team_id: string | null }[] };
+/** Something that is given out: `owner_id` is the organization that added it, null for a global admin. */
+type Shared = { used_by: UsedBy; owner_id: string | null; can_edit: boolean };
+export type Provider = Shared & {
 	id: string;
-	org_id: string | null;
 	name: string;
 	kind: Kind;
 	base_url: string;
@@ -98,7 +103,7 @@ export type Price = {
 };
 export type Model = { model: string; price: Price | null; source: 'custom' | 'provider' | 'list' | null; first: boolean };
 export type Target = { provider_id: string; model: string; tier: number; weight: number };
-export type Route = { id: string; org_id: string | null; name: string; targets: Target[] };
+export type Route = Shared & { id: string; name: string; targets: Target[] };
 export type Settings = { log_content: boolean; log_headers: boolean; show_keys: boolean; log_retention_days: number };
 export type Log = {
 	id: string;
@@ -138,9 +143,8 @@ export type LogDetail = Log & {
 	calls: Log[];
 };
 export type McpAuth = 'none' | 'headers' | 'shared' | 'personal';
-export type McpServer = {
+export type McpServer = Shared & {
 	id: string;
-	org_id: string | null;
 	name: string;
 	url: string;
 	auth: McpAuth;

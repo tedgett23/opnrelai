@@ -1,6 +1,6 @@
 //! JSON API behind the web UI.
 use crate::{
-    access::{Admin, Member, Perm, audit},
+    access::{Member, Perm, audit},
     auth, chat,
     error::ApiError,
     keys, mcp, models, people,
@@ -9,6 +9,7 @@ use crate::{
     sso,
     state::AppState,
     stats,
+    used_by::{self, Manager, UsedBy, What},
 };
 use axum::{
     Json, Router,
@@ -45,6 +46,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/providers/{id}", patch(update_provider).delete(delete_provider))
         .route("/providers/{id}/sync", post(sync_provider))
         .route("/providers/{id}/models", get(list_models).put(set_price))
+        .route("/places", get(used_by::list))
         .route("/routes", get(list_routes).post(create_route))
         .route("/routes/{id}", put(update_route).delete(delete_route))
         .route("/settings", get(get_settings).patch(update_settings))
@@ -90,8 +92,12 @@ pub async fn saved(state: &AppState) {
 #[derive(Serialize, sqlx::FromRow)]
 struct ProviderView {
     id: Uuid,
-    /// Null when every org may use it.
-    org_id: Option<Uuid>,
+    used_by: Jsonb<UsedBy>,
+    /// The org that added it. Null for a global admin.
+    owner_id: Option<Uuid>,
+    /// Whether the person asking may change it.
+    #[sqlx(skip)]
+    can_edit: bool,
     name: String,
     kind: String,
     base_url: String,
@@ -106,19 +112,48 @@ struct ProviderView {
     created_at: DateTime<Utc>,
 }
 
-const PROVIDER_SELECT: &str = "select p.id, p.org_id, p.name, p.kind, p.base_url, p.enabled, p.forward_headers, p.models, p.created_at,
+const PROVIDER_SELECT: &str = "select p.id, p.owner_id, p.name, p.kind, p.base_url, p.enabled, p.forward_headers, p.models, p.created_at,
+    jsonb_build_object('everyone', p.everyone, 'places', (select coalesce(jsonb_agg(jsonb_build_object(
+        'org_id', g.org_id, 'team_id', g.team_id) order by g.org_id, g.team_id), '[]') from grants g where g.provider_id = p.id)) as used_by,
     (select coalesce(jsonb_agg(jsonb_build_object('id', k.id, 'hint', k.key_hint, 'weight', k.weight) order by k.created_at, k.id), '[]')
      from provider_keys k where k.provider_id = p.id) as keys,
     (select count(*) from provider_models m where m.provider_id = p.id and m.listed) as model_count,
     (select min(model) from provider_models m where m.provider_id = p.id and m.listed) as example_model
     from providers p where $1::uuid is null or p.id = $1 order by p.created_at, p.id";
 
+impl ProviderView {
+    /// As this person may see it.
+    fn shown(mut self, m: &Manager) -> Option<Self> {
+        self.can_edit = m.edits(self.owner_id, &self.used_by);
+        if !self.can_edit {
+            self.base_url.clear();
+            self.forward_headers.clear();
+            self.keys = json!([]);
+        }
+        let sees = m.sees(self.owner_id, &self.used_by);
+        m.narrow(&mut self.used_by);
+        sees.then_some(self)
+    }
+}
+
 async fn provider(state: &AppState, id: Uuid) -> Result<ProviderView> {
     Ok(sqlx::query_as(PROVIDER_SELECT).bind(id).fetch_one(&state.db).await?)
 }
 
-async fn list_providers(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<ProviderView>>> {
-    Ok(Json(sqlx::query_as(PROVIDER_SELECT).bind(None::<Uuid>).fetch_all(&state.db).await?))
+/// The same, but only for those who may change it.
+async fn own_provider(state: &AppState, m: &Manager, id: Uuid) -> Result<ProviderView> {
+    let p = provider(state, id).await?;
+    m.need_edit(p.owner_id, &p.used_by)?;
+    Ok(p)
+}
+
+async fn shown_provider(state: &AppState, m: &Manager, id: Uuid) -> Result<ProviderView> {
+    provider(state, id).await?.shown(m).ok_or(ApiError::NotFound)
+}
+
+async fn list_providers(State(state): State<AppState>, m: Manager) -> Result<Json<Vec<ProviderView>>> {
+    let all: Vec<ProviderView> = sqlx::query_as(PROVIDER_SELECT).bind(None::<Uuid>).fetch_all(&state.db).await?;
+    Ok(Json(all.into_iter().filter_map(|p| p.shown(&m)).collect()))
 }
 
 /// A stored key has an `id`; a new one has a `key`.
@@ -205,7 +240,8 @@ fn hint(key: &str) -> String {
 
 #[derive(Deserialize)]
 struct NewProvider {
-    org_id: Option<Uuid>,
+    /// Everyone when left out.
+    used_by: Option<UsedBy>,
     name: String,
     kind: String,
     #[serde(default)]
@@ -222,7 +258,7 @@ struct NewProvider {
 
 async fn create_provider(
     State(state): State<AppState>,
-    Admin(actor): Admin,
+    m: Manager,
     Json(req): Json<NewProvider>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let name = provider_name(&req.name)?;
@@ -237,33 +273,37 @@ async fn create_provider(
         return Err(ApiError::Invalid("A new provider cannot use another provider's key".into()));
     }
     check_keys(&req.keys)?;
+    let used_by = m.give(req.used_by.as_ref())?;
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "insert into providers (id, org_id, name, kind, base_url, forward_headers, models)
+        "insert into providers (id, name, kind, base_url, forward_headers, models, owner_id)
          values ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(id)
-    .bind(req.org_id)
     .bind(&name)
     .bind(&req.kind)
     .bind(&base_url)
     .bind(&headers)
     .bind(&named)
+    .bind(m.org())
     .execute(&mut *tx)
     .await?;
     save_keys(&mut tx, &state, id, &req.keys).await?;
-    let details = json!({ "kind": req.kind, "base_url": base_url, "forward_headers": headers });
-    audit(&mut tx, &actor.user, None, "provider.create", &name, details).await?;
+    let used_by = used_by::save(&mut tx, What::Provider, id, &used_by).await?;
+    used_by::check_name(&mut tx, What::Provider, id).await?;
+    let details = json!({ "kind": req.kind, "base_url": base_url, "forward_headers": headers, "used_by": used_by });
+    audit(&mut tx, &m.0.actor.user, m.org(), "provider.create", &name, details).await?;
     tx.commit().await?;
     // The provider is saved either way: some endpoints have no model list, and the key can be fixed later.
     let warning = models::sync(&state, id, false).await.err().map(|e| e.to_string());
     saved(&state).await;
-    Ok((StatusCode::CREATED, Json(json!({ "provider": provider(&state, id).await?, "warning": warning }))))
+    Ok((StatusCode::CREATED, Json(json!({ "provider": shown_provider(&state, &m, id).await?, "warning": warning }))))
 }
 
 #[derive(Deserialize)]
 struct EditProvider {
+    used_by: Option<UsedBy>,
     name: Option<String>,
     base_url: Option<String>,
     /// The full list; stored keys left out of it are deleted. Missing changes nothing.
@@ -277,11 +317,11 @@ struct EditProvider {
 
 async fn update_provider(
     State(state): State<AppState>,
-    Admin(actor): Admin,
+    m: Manager,
     Path(id): Path<Uuid>,
     Json(req): Json<EditProvider>,
 ) -> Result<Json<ProviderView>> {
-    let current = provider(&state, id).await?;
+    let current = own_provider(&state, &m, id).await?;
     let name = req.name.as_deref().map(provider_name).transpose()?;
     let kind = Kind::parse(&current.kind).ok_or_else(|| ApiError::Invalid("Unknown provider type".into()))?;
     let base_url = req.base_url.as_deref().map(check_url).transpose()?.map(|u| kind.tidy_url(u));
@@ -327,7 +367,11 @@ async fn update_provider(
     if let Some(keys) = &req.keys {
         save_keys(&mut tx, &state, id, keys).await?;
     }
-    audit(&mut tx, &actor.user, None, "provider.update", &current.name, details).await?;
+    if let Some(u) = req.used_by.filter(|u| *u != current.used_by.0) {
+        details["used_by"] = used_by::save(&mut tx, What::Provider, id, &m.give(Some(&u))?).await?;
+    }
+    used_by::check_name(&mut tx, What::Provider, id).await?;
+    audit(&mut tx, &m.0.actor.user, m.org(), "provider.update", &current.name, details).await?;
     tx.commit().await?;
     if named.is_some_and(|n| n != current.models)
         && let Err(e) = models::sync(&state, id, false).await
@@ -335,28 +379,25 @@ async fn update_provider(
         tracing::info!("could not refresh the models of provider {}: {e:#}", current.name);
     }
     saved(&state).await;
-    Ok(Json(provider(&state, id).await?))
+    Ok(Json(shown_provider(&state, &m, id).await?))
 }
 
-async fn delete_provider(
-    State(state): State<AppState>,
-    Admin(actor): Admin,
-    Path(id): Path<Uuid>,
-) -> Result<StatusCode> {
+async fn delete_provider(State(state): State<AppState>, m: Manager, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    own_provider(&state, &m, id).await?;
     let mut tx = state.db.begin().await?;
     let name: String =
         sqlx::query_scalar("delete from providers where id = $1 returning name").bind(id).fetch_one(&mut *tx).await?;
-    audit(&mut tx, &actor.user, None, "provider.delete", &name, json!({})).await?;
+    audit(&mut tx, &m.0.actor.user, m.org(), "provider.delete", &name, json!({})).await?;
     tx.commit().await?;
     saved(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn sync_provider(State(state): State<AppState>, _: Admin, Path(id): Path<Uuid>) -> Result<Json<ProviderView>> {
-    provider(&state, id).await?;
+async fn sync_provider(State(state): State<AppState>, m: Manager, Path(id): Path<Uuid>) -> Result<Json<ProviderView>> {
+    own_provider(&state, &m, id).await?;
     models::sync(&state, id, false).await.map_err(|e| ApiError::Invalid(e.to_string()))?;
     saved(&state).await;
-    Ok(Json(provider(&state, id).await?))
+    Ok(Json(shown_provider(&state, &m, id).await?))
 }
 
 #[derive(Serialize)]
@@ -369,8 +410,8 @@ struct ModelView {
     first: bool,
 }
 
-async fn list_models(State(state): State<AppState>, _: Admin, Path(id): Path<Uuid>) -> Result<Json<Vec<ModelView>>> {
-    let kind = Kind::parse(&provider(&state, id).await?.kind);
+async fn list_models(State(state): State<AppState>, m: Manager, Path(id): Path<Uuid>) -> Result<Json<Vec<ModelView>>> {
+    let kind = Kind::parse(&shown_provider(&state, &m, id).await?.kind);
     type Row = (String, Option<Jsonb<Price>>, Option<Jsonb<Price>>, Option<Jsonb<Price>>, bool);
     let rows: Vec<Row> = sqlx::query_as(
         "select model, custom_price, list_price, catalog_price, custom_first from provider_models
@@ -401,11 +442,11 @@ struct SetPrice {
 
 async fn set_price(
     State(state): State<AppState>,
-    Admin(actor): Admin,
+    m: Manager,
     Path(id): Path<Uuid>,
     Json(req): Json<SetPrice>,
 ) -> Result<StatusCode> {
-    let name = provider(&state, id).await?.name;
+    let name = own_provider(&state, &m, id).await?.name;
     let model = req.model.trim();
     if model.is_empty() || model.len() > 500 {
         return Err(ApiError::Invalid("Enter the model's name".into()));
@@ -416,7 +457,7 @@ async fn set_price(
     let first = req.first && req.price.is_some();
     let details = json!({ "price": req.price, "first": first });
     let mut tx = state.db.begin().await?;
-    audit(&mut tx, &actor.user, None, "price.update", &format!("{name}/{model}"), details).await?;
+    audit(&mut tx, &m.0.actor.user, m.org(), "price.update", &format!("{name}/{model}"), details).await?;
     sqlx::query(
         "insert into provider_models (provider_id, model, listed, custom_price, custom_first) values ($1, $2, false, $3, $4)
          on conflict (provider_id, model) do update
@@ -442,24 +483,65 @@ async fn set_price(
 #[derive(Serialize, sqlx::FromRow)]
 struct RouteView {
     id: Uuid,
-    org_id: Option<Uuid>,
+    used_by: Jsonb<UsedBy>,
+    /// The org that added it. Null for a global admin.
+    owner_id: Option<Uuid>,
+    /// Whether the person asking may change it.
+    #[sqlx(skip)]
+    can_edit: bool,
     name: String,
     targets: Value,
 }
 
-const ROUTE_SELECT: &str = "select r.id, r.org_id, r.name, (select coalesce(jsonb_agg(jsonb_build_object(
+const ROUTE_SELECT: &str = "select r.id, r.owner_id, r.name, jsonb_build_object('everyone', r.everyone, 'places', (select coalesce(jsonb_agg(jsonb_build_object(
+        'org_id', g.org_id, 'team_id', g.team_id) order by g.org_id, g.team_id), '[]') from grants g where g.route_id = r.id)) as used_by,
+    (select coalesce(jsonb_agg(jsonb_build_object(
         'provider_id', t.provider_id, 'model', t.model, 'tier', t.tier, 'weight', t.weight) order by t.tier, t.position), '[]')
     from route_targets t where t.route_id = r.id) as targets
     from routes r where $1::uuid is null or r.id = $1 order by r.name, r.id";
 
-async fn list_routes(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<RouteView>>> {
-    Ok(Json(sqlx::query_as(ROUTE_SELECT).bind(None::<Uuid>).fetch_all(&state.db).await?))
+impl RouteView {
+    /// As this person may see it. `known` are the providers they know of; None for all.
+    fn shown(mut self, m: &Manager, known: Option<&[Uuid]>) -> Option<Self> {
+        self.can_edit = m.edits(self.owner_id, &self.used_by);
+        if let (Some(known), Some(targets)) = (known, self.targets.as_array_mut()) {
+            targets.retain(|t| known.iter().any(|k| t["provider_id"] == k.to_string()));
+        }
+        let sees = m.sees(self.owner_id, &self.used_by);
+        m.narrow(&mut self.used_by);
+        sees.then_some(self)
+    }
+}
+
+/// The providers someone may build routes with. None for all.
+async fn known_providers(state: &AppState, m: &Manager) -> Result<Option<Vec<Uuid>>> {
+    if m.org().is_none() {
+        return Ok(None);
+    }
+    let all: Vec<ProviderView> = sqlx::query_as(PROVIDER_SELECT).bind(None::<Uuid>).fetch_all(&state.db).await?;
+    Ok(Some(all.into_iter().filter(|p| m.sees(p.owner_id, &p.used_by)).map(|p| p.id).collect()))
+}
+
+async fn list_routes(State(state): State<AppState>, m: Manager) -> Result<Json<Vec<RouteView>>> {
+    let known = known_providers(&state, &m).await?;
+    let all: Vec<RouteView> = sqlx::query_as(ROUTE_SELECT).bind(None::<Uuid>).fetch_all(&state.db).await?;
+    Ok(Json(all.into_iter().filter_map(|r| r.shown(&m, known.as_deref())).collect()))
+}
+
+async fn route(state: &AppState, id: Uuid) -> Result<RouteView> {
+    Ok(sqlx::query_as(ROUTE_SELECT).bind(id).fetch_one(&state.db).await?)
+}
+
+async fn own_route(state: &AppState, m: &Manager, id: Uuid) -> Result<RouteView> {
+    let r = route(state, id).await?;
+    m.need_edit(r.owner_id, &r.used_by)?;
+    Ok(r)
 }
 
 #[derive(Deserialize)]
 struct RouteEdit {
-    /// Only read when creating. Null shares the route with every org.
-    org_id: Option<Uuid>,
+    /// When left out, a new route is for everyone and an old one stays as it is.
+    used_by: Option<UsedBy>,
     name: String,
     targets: Vec<TargetEdit>,
 }
@@ -478,7 +560,7 @@ impl RouteEdit {
         json!({ "targets": self.targets.iter().map(|t| json!([t.model, t.tier, t.weight])).collect::<Vec<_>>() })
     }
 
-    fn check(&self) -> Result<()> {
+    fn check(&self, known: Option<&[Uuid]>) -> Result<()> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > 200 || name.contains(char::is_whitespace) {
             return Err(ApiError::Invalid("Give the route a model name without spaces".into()));
@@ -487,6 +569,9 @@ impl RouteEdit {
             return Err(ApiError::Invalid("A route needs between 1 and 50 targets".into()));
         }
         for t in &self.targets {
+            if known.is_some_and(|k| !k.contains(&t.provider_id)) {
+                return Err(ApiError::Invalid("One of the providers no longer exists".into()));
+            }
             check_weight(t.weight)?;
             if t.model.trim().is_empty() || t.model.len() > 500 {
                 return Err(ApiError::Invalid("Choose a model for every target".into()));
@@ -496,21 +581,6 @@ impl RouteEdit {
     }
 
     async fn save_targets(&self, tx: &mut PgConnection, route: Uuid) -> Result<()> {
-        // Otherwise a route would let one org use another's provider.
-        let ids: Vec<Uuid> = self.targets.iter().map(|t| t.provider_id).collect();
-        let foreign: bool = sqlx::query_scalar(
-            "select exists(select 1 from providers p, routes r where p.id = any($1) and r.id = $2
-             and p.org_id is not null and p.org_id is distinct from r.org_id)",
-        )
-        .bind(ids)
-        .bind(route)
-        .fetch_one(&mut *tx)
-        .await?;
-        if foreign {
-            return Err(ApiError::Invalid(
-                "One of the providers belongs to a different organization than the route".into(),
-            ));
-        }
         sqlx::query("delete from route_targets where route_id = $1").bind(route).execute(&mut *tx).await?;
         for (i, t) in self.targets.iter().enumerate() {
             sqlx::query(
@@ -537,32 +607,39 @@ impl RouteEdit {
 
 async fn create_route(
     State(state): State<AppState>,
-    Admin(actor): Admin,
+    m: Manager,
     Json(req): Json<RouteEdit>,
 ) -> Result<(StatusCode, Json<RouteView>)> {
-    req.check()?;
+    let known = known_providers(&state, &m).await?;
+    req.check(known.as_deref())?;
+    let used_by = m.give(req.used_by.as_ref())?;
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
-    sqlx::query("insert into routes (id, org_id, name) values ($1, $2, $3)")
+    sqlx::query("insert into routes (id, name, owner_id) values ($1, $2, $3)")
         .bind(id)
-        .bind(req.org_id)
         .bind(req.name.trim())
+        .bind(m.org())
         .execute(&mut *tx)
         .await?;
     req.save_targets(&mut tx, id).await?;
-    audit(&mut tx, &actor.user, None, "route.create", req.name.trim(), req.describe()).await?;
+    let mut details = req.describe();
+    details["used_by"] = used_by::save(&mut tx, What::Route, id, &used_by).await?;
+    used_by::check_name(&mut tx, What::Route, id).await?;
+    audit(&mut tx, &m.0.actor.user, m.org(), "route.create", req.name.trim(), details).await?;
     tx.commit().await?;
     saved(&state).await;
-    Ok((StatusCode::CREATED, Json(sqlx::query_as(ROUTE_SELECT).bind(id).fetch_one(&state.db).await?)))
+    Ok((StatusCode::CREATED, Json(route(&state, id).await?.shown(&m, known.as_deref()).ok_or(ApiError::NotFound)?)))
 }
 
 async fn update_route(
     State(state): State<AppState>,
-    Admin(actor): Admin,
+    m: Manager,
     Path(id): Path<Uuid>,
     Json(req): Json<RouteEdit>,
 ) -> Result<Json<RouteView>> {
-    req.check()?;
+    own_route(&state, &m, id).await?;
+    let known = known_providers(&state, &m).await?;
+    req.check(known.as_deref())?;
     let mut tx = state.db.begin().await?;
     let found = sqlx::query("update routes set name = $2 where id = $1")
         .bind(id)
@@ -573,29 +650,41 @@ async fn update_route(
         return Err(ApiError::NotFound);
     }
     req.save_targets(&mut tx, id).await?;
-    audit(&mut tx, &actor.user, None, "route.update", req.name.trim(), req.describe()).await?;
+    let mut details = req.describe();
+    if let Some(u) = &req.used_by {
+        details["used_by"] = used_by::save(&mut tx, What::Route, id, &m.give(Some(u))?).await?;
+    }
+    used_by::check_name(&mut tx, What::Route, id).await?;
+    audit(&mut tx, &m.0.actor.user, m.org(), "route.update", req.name.trim(), details).await?;
     tx.commit().await?;
     saved(&state).await;
-    Ok(Json(sqlx::query_as(ROUTE_SELECT).bind(id).fetch_one(&state.db).await?))
+    Ok(Json(route(&state, id).await?.shown(&m, known.as_deref()).ok_or(ApiError::NotFound)?))
 }
 
-async fn delete_route(State(state): State<AppState>, Admin(actor): Admin, Path(id): Path<Uuid>) -> Result<StatusCode> {
+async fn delete_route(State(state): State<AppState>, m: Manager, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    own_route(&state, &m, id).await?;
     let mut tx = state.db.begin().await?;
     let name: String =
         sqlx::query_scalar("delete from routes where id = $1 returning name").bind(id).fetch_one(&mut *tx).await?;
-    audit(&mut tx, &actor.user, None, "route.delete", &name, json!({})).await?;
+    audit(&mut tx, &m.0.actor.user, m.org(), "route.delete", &name, json!({})).await?;
     tx.commit().await?;
     saved(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Everything the org could allow someone to use, for the pickers in the UI.
+/// What there is to use, for the pickers in the UI. Those who decide what others may use see what
+/// any team in the org was given, and the rest only what they were given themselves.
 async fn all_models(State(state): State<AppState>, m: Member) -> Json<Value> {
     let snap = state.snapshot.load_full();
-    let (routes, models) = snap.models_for(m.org, &Default::default());
+    let who = if [Perm::Limits, Perm::Keys, Perm::Services].iter().any(|p| m.perms.has(*p)) {
+        snap.anyone_in(m.org)
+    } else {
+        m.who()
+    };
+    let (routes, models) = snap.models_for(&who, &Default::default());
     let models: Vec<String> = models.into_iter().map(|(p, m)| format!("{p}/{m}")).collect();
     let tools: Vec<String> =
-        snap.mcp_for(m.org).flat_map(|s| s.tools.iter().map(|t| format!("{}/{}", s.name, t.name))).collect();
+        snap.mcp_for(&who).flat_map(|s| s.tools.iter().map(|t| format!("{}/{}", s.name, t.name))).collect();
     Json(json!({ "routes": routes, "models": models, "tools": tools }))
 }
 
@@ -634,7 +723,7 @@ async fn update_settings(state: State<AppState>, m: Member, Json(req): Json<Edit
         return Err(ApiError::Invalid("Logs can be kept for 1 to 3650 days".into()));
     }
     if req.log_retention_days.is_some() && !m.actor.user.is_admin {
-        return Err(ApiError::Forbidden("Only install administrators can change how long logs are kept"));
+        return Err(ApiError::Forbidden("Only global admins can change how long logs are kept"));
     }
     let mut tx = state.db.begin().await?;
     let name: String = sqlx::query_scalar(

@@ -15,7 +15,8 @@
 		['logs', 'See all usage', 'Usage and logs of the whole organization, without conversations'],
 		['content', 'Read conversations', 'Saved prompts and responses, in logs they can see'],
 		['settings', 'Change settings', 'Decide whether conversations and headers are saved'],
-		['audit', 'Read the audit log', 'Who changed what']
+		['audit', 'Read the audit log', 'Who changed what'],
+		['services', 'Add services', 'Providers, routes and MCP servers for the organization']
 	];
 	let notice = $state(''), error = $state('');
 	let link = $state<{ token: string; email: string } | null>(null);
@@ -52,7 +53,7 @@
 {#if notice}<p class="warning mb-4" role="status">{notice}</p>{/if}
 <div class="panel relative overflow-x-auto">
 	<table class="w-full">
-		<thead><tr><th>Account</th><th>Organizations</th><th>Install admin</th><th>Status</th><th><span class="sr-only">Actions</span></th></tr></thead>
+		<thead><tr><th>Account</th><th>Organizations</th><th>Global admin</th><th>Status</th><th><span class="sr-only">Actions</span></th></tr></thead>
 		<tbody>
 			{#each data.accounts as a (a.id)}
 				{#if a.id === data.status.user?.id}
@@ -61,7 +62,7 @@
 					<tr>
 						<td><span class="font-medium">{a.name || a.email}</span>{#if a.name}<span class="block text-xs text-muted">{a.email}</span>{/if}{#if a.pending}<span class="block text-xs text-warn">Has not signed in yet</span>{:else if a.sso.length}<span class="block text-xs text-muted">Signs in with {a.sso.join(', ')}</span>{/if}</td>
 						<td class="text-muted">{a.orgs.join(', ') || 'None'}</td>
-						<td><label class="flex items-center gap-2"><input type="checkbox" checked={a.is_admin} onchange={(e) => { if (e.currentTarget.checked) { e.currentTarget.checked = false; promoting = a; } else edit(a, { is_admin: false }); }} />{a.is_admin ? 'Yes' : 'No'}</label></td>
+						<td>{#if a.is_admin && a.admin_sso}Yes<span class="block text-xs text-muted">Through {a.admin_sso}</span>{:else}<label class="flex items-center gap-2"><input type="checkbox" checked={a.is_admin} onchange={(e) => { if (e.currentTarget.checked) { e.currentTarget.checked = false; promoting = a; } else edit(a, { is_admin: false }); }} />{a.is_admin ? 'Yes' : 'No'}</label>{/if}</td>
 						<td><label class="flex items-center gap-2"><input type="checkbox" checked={!a.disabled} onchange={(e) => edit(a, { disabled: !e.currentTarget.checked })} />{a.disabled ? 'Off' : 'On'}</label></td>
 						<td class="text-right whitespace-nowrap">
 							<button class="icon-btn" onclick={() => invite(a)} aria-label="Password link for {a.email}" title="Link to choose a new password"><Link size={16} /></button>
@@ -74,7 +75,7 @@
 		</tbody>
 	</table>
 </div>
-<p class="hint mt-3">Add people from an organization's People page. An account that is off cannot sign in, and its personal keys stop working.</p>
+<p class="hint mt-3">Add people from an organization's People page. Tick <em>Global admin</em> for those who may change everything, or make a group global admins with a rule under Single sign-on. An account that is off cannot sign in, and its personal keys stop working.</p>
 
 <header class="mt-10 mb-4 flex items-center justify-between gap-4">
 	<div><h2 class="text-base font-semibold">Custom roles</h2><p class="text-muted">For people who need more than their own keys, but not everything.</p></div>
@@ -115,7 +116,7 @@
 	</Modal>
 {/if}
 {#if promoting}
-	<Confirm title="Make {promoting.email} an install admin?" text="They can then change everything, in every organization, including provider keys and other administrators." action="Make admin" onclose={() => (promoting = null)} onconfirm={() => promoting && edit(promoting, { is_admin: true })} />
+	<Confirm title="Make {promoting.email} a global admin?" text="They can then change everything, in every organization, including provider keys and other administrators." action="Make admin" onclose={() => (promoting = null)} onconfirm={() => promoting && edit(promoting, { is_admin: true })} />
 {/if}
 {#if unlinking}
 	<Confirm title="Disconnect {unlinking.email} from {unlinking.sso.join(', ')}?" text="They are signed out. Whoever next signs in there with this email address gets this account, so do this when their account at the provider was made again." action="Disconnect" onclose={() => (unlinking = null)} onconfirm={() => { const a = unlinking; if (a) run(() => api(`/users/${a.id}/sso`, 'DELETE')); }} />

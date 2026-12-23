@@ -98,7 +98,7 @@
 			{#each members.members as m (m.user_id)}
 				<li class="flex items-center gap-2 py-2">
 					<span class="min-w-0 flex-1 truncate">{m.name}{#if m.sso}<span class="block text-xs text-muted">From {m.sso}</span>{/if}</span>
-					<Select small label="Role of {m.name}" options={[['member', 'Member'], ['admin', 'Team admin']]} value={m.role} onchange={(v) => member(m.user_id, v)} />
+					<Select small label="Role of {m.name}" options={[['member', 'Team member'], ['admin', 'Team admin']]} value={m.role} onchange={(v) => member(m.user_id, v)} />
 					<button class="icon-btn" aria-label="Remove {m.name}" title="Remove" onclick={() => member(m.user_id, null)}><X size={16} /></button>
 				</li>
 			{:else}<li class="py-2 text-muted">Nobody yet.</li>{/each}
@@ -112,7 +112,7 @@
 	</Modal>
 {/if}
 {#if editing}
-	<AccessForm title="Edit {editing.name}" path="/teams/{editing.id}" name={data.me.can('people') ? editing.name : undefined} access={editing} above="Everything the organization may use" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
+	<AccessForm title="Edit {editing.name}" path="/teams/{editing.id}" name={data.me.can('people') ? editing.name : undefined} access={editing} above="Everything shared with this team" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
 {/if}
 {#if removing}
 	<Confirm title="Delete {removing.name}?" text={removing.keys ? `Its keys are deleted too (${removing.keys}), so apps using them lose access right away. Logs are kept.` : 'Its people stay in the organization, and logs are kept.'} action="Delete team" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />

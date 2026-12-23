@@ -100,7 +100,7 @@
 {/if}
 {#if link}<InviteLink {...link} onclose={() => (link = null)} />{/if}
 {#if editing}
-	<AccessForm title="Access and limits for {editing.name || editing.email}" path="/members/{editing.user_id}" access={editing} above="Everything the organization may use" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
+	<AccessForm title="Access and limits for {editing.name || editing.email}" path="/members/{editing.user_id}" access={editing} above="Everything shared with them" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
 {/if}
 {#if removing}
 	<Confirm title="Remove {removing.email}?" text="They leave this organization and its teams, and their personal keys here are deleted. Their account and logs are kept.{removing.sso ? ` They come back when they sign in with ${removing.sso}, unless their groups change.` : ''}" action="Remove person" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />

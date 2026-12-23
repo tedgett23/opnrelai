@@ -23,6 +23,7 @@ pub mod state;
 pub mod stats;
 pub mod translate;
 pub mod ui;
+pub mod used_by;
 
 use axum::{Router, routing::get};
 use http::{HeaderValue, header};

@@ -709,6 +709,218 @@ async fn people_only_reach_what_their_role_allows() {
     db.drop().await;
 }
 
+/// Who something is for: orgs, or teams in them.
+fn only(places: &[(&str, Option<&str>)]) -> Value {
+    let places: Vec<_> = places.iter().map(|(org, team)| json!({ "org_id": org, "team_id": team })).collect();
+    json!({ "everyone": false, "places": places })
+}
+
+#[tokio::test]
+async fn things_are_given_to_orgs_and_teams() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let url = thousand_tokens().await;
+    let id = |v: Value| v["id"].as_str().unwrap().to_string();
+    let first = n.ok("GET", "/orgs", Value::Null).await[0]["id"].as_str().unwrap().to_string();
+    let second = id(n.ok("POST", "/orgs", json!({ "name": "Second" })).await);
+    let q = format!("?org={second}");
+    let a = id(n.ok("POST", "/teams", json!({ "name": "A" })).await);
+    let b = id(n.ok("POST", "/teams", json!({ "name": "B" })).await);
+    let c = id(n.ok("POST", &format!("/teams{q}"), json!({ "name": "C" })).await);
+    // Team A of the first org, and team C of the second.
+    let to = only(&[(&first, Some(&a)), (&second, Some(&c))]);
+    let p = id(n.add_provider(&url, json!({ "name": "p", "used_by": to })).await["provider"].take());
+    let path = format!("/providers/{p}");
+    let share = async |to: Value| n.ok("PATCH", &path, json!({ "used_by": to })).await;
+
+    let make = async |n: &Node, q: &str, body: Value| {
+        n.ok("POST", &format!("/keys{q}"), body).await["secret"].as_str().unwrap().to_string()
+    };
+    let of_org = make(&n, "", json!({ "name": "org" })).await;
+    let of_a = make(&n, "", json!({ "name": "a", "team_id": a })).await;
+    let of_b = make(&n, "", json!({ "name": "b", "team_id": b })).await;
+    let of_c = make(&n, &q, json!({ "name": "c", "team_id": c })).await;
+    let (ann, ann_id) = n.person("ann@example.com", "", json!({})).await;
+    let own = make(&ann, "", json!({ "name": "own", "personal": true })).await;
+    let status = async |keys: &[&String]| {
+        let mut out = vec![];
+        for k in keys {
+            out.push(n.ask(k, "p/m").await);
+        }
+        out
+    };
+    assert_eq!(status(&[&of_org, &of_a, &of_b, &of_c, &own]).await, [404, 200, 404, 200, 404]);
+
+    // A personal key without a team, and the chat, follow the teams of the person.
+    let models = async |who: &Node| who.ok("GET", "/models", Value::Null).await["models"].as_array().unwrap().len();
+    let chat =
+        async |who: &Node| who.ok("GET", "/chats/options", Value::Null).await["models"].as_array().unwrap().len();
+    assert_eq!((models(&ann).await, chat(&ann).await), (0, 0));
+    n.ok("PUT", &format!("/teams/{a}/members/{ann_id}"), json!({ "role": "member" })).await;
+    assert_eq!(status(&[&own]).await, [200]);
+    assert_eq!((models(&ann).await, chat(&ann).await), (1, 1));
+    // Even then, their key for another team is that team's.
+    n.ok("PUT", &format!("/teams/{b}/members/{ann_id}"), json!({ "role": "member" })).await;
+    let for_b = make(&ann, "", json!({ "name": "for b", "personal": true, "team_id": b })).await;
+    assert_eq!(status(&[&for_b]).await, [404]);
+    n.ok("DELETE", &format!("/teams/{a}/members/{ann_id}"), Value::Null).await;
+    assert_eq!(status(&[&own]).await, [404]);
+
+    // It can be changed at any time. A whole org makes its teams needless.
+    let now = share(only(&[(&first, Some(&a)), (&first, None)])).await;
+    assert_eq!(now["used_by"], only(&[(&first, None)]));
+    assert_eq!(status(&[&of_org, &of_b, &of_c, &own]).await, [200, 200, 404, 200]);
+    n.ok("PATCH", &path, json!({ "enabled": true })).await;
+    assert_eq!(status(&[&of_c]).await, [404], "leaving it out changes nothing");
+    assert_eq!(n.api("PATCH", &path, json!({ "used_by": only(&[(&first, Some(&c))]) })).await.0, 400);
+
+    // Names may repeat as long as it is clear which is meant.
+    let twin = async |to: Value| {
+        let body = json!({ "name": "p", "kind": "custom", "base_url": "http://127.0.0.1:1/v1", "used_by": to });
+        n.api("POST", "/providers", body).await
+    };
+    assert_eq!(twin(only(&[(&first, None)])).await.0, 409);
+    let other = id(twin(only(&[(&second, None)])).await.1["provider"].take());
+    assert_eq!(status(&[&of_org, &of_c]).await, [200, 502]);
+    let both = only(&[(&first, None), (&second, None)]);
+    assert_eq!(n.api("PATCH", &path, json!({ "used_by": both })).await.0, 409);
+    assert_eq!(status(&[&of_c]).await, [502], "a refused change leaves nothing behind");
+    share(only(&[(&second, Some(&c))])).await;
+    assert_eq!(status(&[&of_c]).await, [200], "a team's own comes before the org's");
+    n.ok("DELETE", &format!("/providers/{other}"), Value::Null).await;
+    share(json!({ "everyone": true })).await;
+    assert_eq!(status(&[&of_org, &of_a, &of_c, &own]).await, [200, 200, 200, 200]);
+
+    // Routes are given out the same way.
+    let target = json!([{ "provider_id": p, "model": "m", "tier": 0 }]);
+    let route = json!({ "name": "fast", "targets": target, "used_by": only(&[(&first, Some(&b))]) });
+    let route = id(n.ok("POST", "/routes", route).await);
+    assert_eq!((n.ask(&of_b, "fast").await, n.ask(&of_a, "fast").await), (200, 404));
+    n.ok("PUT", &format!("/routes/{route}"), json!({ "name": "fast", "targets": target })).await;
+    assert_eq!(n.ask(&of_a, "fast").await, 404);
+    n.ok("DELETE", &format!("/teams/{b}"), Value::Null).await;
+    assert_eq!(n.ask(&of_a, "fast").await, 404, "without its last team, nobody has it");
+
+    assert_eq!(ann.api("GET", "/places", Value::Null).await.0, 403);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn org_admins_manage_what_their_org_added() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let url = thousand_tokens().await;
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let first = id(&n.ok("GET", "/orgs", Value::Null).await[0]);
+    let second = id(&n.ok("POST", "/orgs", json!({ "name": "Second" })).await);
+    let team = id(&n.ok("POST", &format!("/teams?org={second}"), json!({ "name": "Team" })).await);
+    let (ann, _) = n.person("ann@example.com", &format!("?org={second}"), json!({ "role": "admin" })).await;
+    let (bob, _) = n.person("bob@example.com", &format!("?org={second}"), json!({})).await;
+    let add = |name: &str, used_by: Value| {
+        json!({ "name": name, "kind": "custom", "base_url": url, "keys": [{ "key": "install-secret-key-1234" }],
+            "models": ["m"], "forward_headers": ["x-secret"], "used_by": used_by })
+    };
+    let all = json!({ "everyone": true });
+    let shared = id(&n.ok("POST", "/providers", add("shared", all.clone())).await["provider"]);
+    let given =
+        id(&n.ok("POST", "/providers", add("given", only(&[(&first, None), (&second, None)]))).await["provider"]);
+    let hidden = id(&n.ok("POST", "/providers", add("hidden", only(&[(&first, None)]))).await["provider"]);
+
+    // An org admin adds things for their org, whether they say so or not.
+    let mut body = add("own", Value::Null);
+    let made = ann.ok("POST", "/providers", body.clone()).await["provider"].clone();
+    assert_eq!((&made["can_edit"], &made["used_by"]), (&json!(true), &only(&[(&second, None)])));
+    let own = id(&made);
+    for to in [all.clone(), only(&[(&first, None)]), only(&[(&second, None), (&first, None)])] {
+        body["name"] = "more".into();
+        body["used_by"] = to.clone();
+        assert_eq!(ann.api("POST", "/providers", body.clone()).await.0, 403, "{to}");
+        assert_eq!(ann.api("PATCH", &format!("/providers/{own}"), json!({ "used_by": to })).await.0, 403);
+    }
+    ann.ok("PATCH", &format!("/providers/{own}"), json!({ "used_by": only(&[(&second, Some(&team))]) })).await;
+
+    // They see what they were given, without anything secret or about other orgs.
+    let list = ann.ok("GET", "/providers", Value::Null).await;
+    let names: Vec<_> = list.as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["shared", "given", "own"]);
+    for p in &list.as_array().unwrap()[..2] {
+        assert_eq!((&p["can_edit"], &p["base_url"], &p["keys"]), (&json!(false), &json!(""), &json!([])));
+        assert_eq!(p["forward_headers"], json!([]));
+    }
+    assert!(!list.to_string().contains(&first), "{list}");
+    assert_eq!(ann.ok("GET", "/places", Value::Null).await.as_array().unwrap().len(), 1);
+    assert_eq!(ann.ok("GET", &format!("/providers/{given}/models"), Value::Null).await[0]["model"], "m");
+
+    // And may not touch any of it, nor know of the rest.
+    for (id, want) in [(&shared, 403), (&given, 403), (&hidden, 404)] {
+        let price = json!({ "model": "m", "price": { "input": 0, "output": 0 } });
+        for (method, path, body) in [
+            ("PATCH", "", json!({ "base_url": "http://127.0.0.1:1/v1" })),
+            ("POST", "/sync", Value::Null),
+            ("PUT", "/models", price),
+            ("DELETE", "", Value::Null),
+        ] {
+            let path = format!("/providers/{id}{path}");
+            assert_eq!(ann.api(method, &path, body).await.0, want, "{method} {path}");
+        }
+    }
+    assert_eq!(ann.api("GET", &format!("/providers/{hidden}/models"), Value::Null).await.0, 404);
+    assert_eq!(ann.api("GET", &format!("/providers?org={first}"), Value::Null).await.0, 403);
+
+    // The same goes for routes, which cannot lead to a provider they do not know.
+    let route =
+        |name: &str, p: &str| json!({ "name": name, "targets": [{ "provider_id": p, "model": "m", "tier": 0 }] });
+    assert_eq!(ann.api("POST", "/routes", route("r", &hidden)).await.0, 400);
+    let mine = id(&ann.ok("POST", "/routes", route("r", &given)).await);
+    assert_eq!(ann.api("PUT", &format!("/routes/{mine}"), route("r", &hidden)).await.0, 400);
+    let mut theirs = route("theirs", &hidden);
+    theirs["targets"].as_array_mut().unwrap().push(json!({ "provider_id": given, "model": "m", "tier": 1 }));
+    let theirs = id(&n.ok("POST", "/routes", theirs).await);
+    let routes = ann.ok("GET", "/routes", Value::Null).await;
+    assert_eq!((routes.as_array().unwrap().len(), routes[1]["targets"].as_array().unwrap().len()), (2, 1));
+    assert_eq!(ann.api("PUT", &format!("/routes/{theirs}"), route("x", &own)).await.0, 403);
+    assert_eq!(ann.api("DELETE", &format!("/routes/{theirs}"), Value::Null).await.0, 403);
+    // And for MCP servers.
+    let mcp = |to: Value| {
+        json!({ "name": "desk", "url": "http://127.0.0.1:1/secret", "auth": "headers",
+        "headers": [{ "name": "x-token", "value": "v" }], "used_by": to })
+    };
+    let theirs = id(&n.ok("POST", "/mcp/servers", mcp(all)).await["server"]);
+    let mine_too = id(&ann.ok("POST", "/mcp/servers", mcp(Value::Null)).await["server"]);
+    let servers = ann.ok("GET", "/mcp/servers", Value::Null).await;
+    let given_one = servers.as_array().unwrap().iter().find(|s| s["id"] == theirs.as_str()).unwrap();
+    assert_eq!(
+        (&given_one["url"], &given_one["header_names"], &given_one["error"]),
+        (&json!(""), &json!([]), &Value::Null)
+    );
+    for (method, path, body) in [
+        ("PATCH", "", json!({ "url": "http://127.0.0.1:2/mcp" })),
+        ("POST", "/sync", Value::Null),
+        ("PUT", "/tools", json!({ "disabled": [] })),
+        ("DELETE", "", Value::Null),
+    ] {
+        assert_eq!(ann.api(method, &format!("/mcp/servers/{theirs}{path}"), body).await.0, 403, "{method} {path}");
+    }
+    ann.ok("PATCH", &format!("/mcp/servers/{mine_too}"), json!({ "enabled": false })).await;
+
+    // Once a global admin gives it to others too, it is no longer the org's to change.
+    let audit = ann.ok("GET", "/audit?q=own", Value::Null).await.to_string();
+    assert!(audit.contains("provider.create") && audit.contains("provider.update"), "{audit}");
+    n.ok("PATCH", &format!("/providers/{own}"), json!({ "used_by": only(&[(&first, None), (&second, None)]) })).await;
+    assert_eq!(ann.api("PATCH", &format!("/providers/{own}"), json!({ "enabled": false })).await.0, 403);
+    // The install sees all of it, whichever org is chosen.
+    let everything = n.ok("GET", &format!("/providers?org={first}"), Value::Null).await;
+    assert!(everything.as_array().unwrap().iter().all(|p| p["can_edit"] == true && p["base_url"] != ""));
+    assert_eq!(everything.as_array().unwrap().len(), 4);
+
+    for path in ["/providers", "/routes", "/mcp/servers", "/places"] {
+        assert_eq!(bob.api("GET", path, Value::Null).await.0, 403, "{path}");
+    }
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn orgs_are_kept_apart() {
     let db = Db::new().await;
@@ -717,10 +929,11 @@ async fn orgs_are_kept_apart() {
     let url = thousand_tokens().await;
     let second = n.ok("POST", "/orgs", json!({ "name": "Second" })).await["id"].as_str().unwrap().to_string();
     let q = format!("?org={second}");
-    let own = n.add_provider(&url, json!({ "name": "own", "org_id": second })).await["provider"]["id"].clone();
+    let own =
+        n.add_provider(&url, json!({ "name": "own", "used_by": only(&[(&second, None)]) })).await["provider"]["id"]
+            .clone();
     let target = json!([{ "provider_id": own, "model": "m", "tier": 0 }]);
-    let leak = json!({ "name": "leak", "targets": target });
-    assert_eq!(n.api("POST", "/routes", leak).await.0, 400, "a shared route cannot use one org's provider");
+    n.ok("POST", "/routes", json!({ "name": "leak", "targets": target })).await;
 
     let made = n.ok("POST", &format!("/keys{q}"), json!({ "name": "theirs" })).await;
     let theirs = made["secret"].as_str().unwrap();
@@ -728,6 +941,7 @@ async fn orgs_are_kept_apart() {
     assert_eq!((n.ask(theirs, "own/m").await, n.ask(&ours, "own/m").await), (200, 404));
     n.log(1).await;
     assert_eq!(n.ok("GET", &format!("/stats{q}"), Value::Null).await["totals"]["requests"], 1);
+    assert_eq!(n.ask(&ours, "leak").await, 403, "a route for everyone does not open up another org's provider");
 
     let (ann, _) = n.person("ann@example.com", &q, json!({ "role": "admin" })).await;
     let first = n.ok("GET", "/orgs", Value::Null).await[0]["id"].as_str().unwrap().to_string();
@@ -742,6 +956,9 @@ async fn orgs_are_kept_apart() {
 
     n.ok("DELETE", &format!("/orgs/{second}"), Value::Null).await;
     assert_eq!(n.ask(theirs, "own/m").await, 401);
+    let left = n.ok("GET", "/providers", Value::Null).await;
+    assert_eq!(left[0]["used_by"], json!({ "everyone": false, "places": [] }), "it is kept, but nobody has it");
+    assert_eq!(n.ask(&ours, "own/m").await, 404);
     assert_eq!(n.api("DELETE", &format!("/orgs/{first}"), Value::Null).await.0, 400);
     db.drop().await;
 }

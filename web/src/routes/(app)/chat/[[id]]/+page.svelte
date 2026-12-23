@@ -366,7 +366,7 @@
 				<div class="mx-auto max-w-3xl px-4 py-6 text-[0.95rem] leading-relaxed" {@attach follow}>
 					{#if problem}<p class="warning">{problem}</p>
 					{:else if options && !options.models.length}
-						<div class="py-20 text-center"><p class="font-medium">There are no models to chat with yet</p><p class="mt-1 text-muted">{#if data.me.isAdmin}<a class="text-accent underline underline-offset-2" href="/providers">Add a provider</a> to get started.{:else}Ask an administrator to give you access to one.{/if}</p></div>
+						<div class="py-20 text-center"><p class="font-medium">There are no models to chat with yet</p><p class="mt-1 text-muted">{#if data.me.can('services')}<a class="text-accent underline underline-offset-2" href="/providers">Add a provider</a> to get started.{:else}Ask an administrator to give you access to one.{/if}</p></div>
 					{:else if !messages.length && !busy}
 						<div class="py-[18vh] text-center">
 							{#if temporary}

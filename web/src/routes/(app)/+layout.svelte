@@ -46,9 +46,9 @@
 		{
 			title: 'Administration',
 			links: [
-				{ href: '/providers', label: 'Providers', icon: Plug, show: data.me.isAdmin },
-				{ href: '/routes', label: 'Routes', icon: Split, show: data.me.isAdmin },
-				{ href: '/mcp-servers', label: 'MCP servers', icon: Server, show: data.me.isAdmin },
+				{ href: '/providers', label: 'Providers', icon: Plug, show: data.me.can('services') },
+				{ href: '/routes', label: 'Routes', icon: Split, show: data.me.can('services') },
+				{ href: '/mcp-servers', label: 'MCP servers', icon: Server, show: data.me.can('services') },
 				{ href: '/organizations', label: 'Organizations', icon: Building2, show: data.me.isAdmin },
 				{ href: '/sso', label: 'Single sign-on', icon: LogIn, show: data.me.isAdmin },
 				{ href: '/accounts', label: 'Accounts', icon: ShieldCheck, show: data.me.isAdmin }

@@ -2,12 +2,12 @@
 	import { invalidateAll } from '$app/navigation';
 	import { api, message, type Provider } from '#lib/api.ts';
 	import Modal from '#lib/components/Modal.svelte';
+	import UsedByNote from '#lib/components/UsedByNote.svelte';
 	import { Pencil, Plus, RefreshCw, Trash2 } from '@lucide/svelte';
 	import ModelPrices from './ModelPrices.svelte';
 	import ProviderForm from './ProviderForm.svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
-	const orgName = (id: string | null) => data.status.orgs?.find((o) => o.id === id)?.name;
 
 	let editing = $state<Provider | null>(null);
 	let showForm = $state(false);
@@ -59,14 +59,16 @@
 			<tbody>
 				{#each data.providers as p (p.id)}
 					<tr>
-						<td class="font-medium">{p.name}{#if p.org_id}<span class="block text-xs font-normal text-muted">Only {orgName(p.org_id)}</span>{/if}{#if !p.keys.length}<span class="block text-xs font-normal text-muted">No API key</span>{/if}</td>
+						<td class="font-medium">{p.name}<UsedByNote places={data.places} value={p.used_by} owner={p.owner_id} canEdit={p.can_edit} />{#if p.can_edit && !p.keys.length}<span class="block text-xs font-normal text-muted">No API key</span>{/if}</td>
 						<td class="text-muted">{p.base_url}{#if p.forward_headers.length}<span class="block text-xs">Forwards {p.forward_headers.join(', ')}</span>{/if}</td>
 						<td class="tabular-nums"><button class="text-accent underline-offset-2 hover:underline" onclick={() => (viewing = p)} aria-label="Models and prices for {p.name}">{p.model_count}</button></td>
-						<td><label class="flex items-center gap-2"><input type="checkbox" checked={p.enabled} onchange={(e) => { const enabled = e.currentTarget.checked; run(() => api(`/providers/${p.id}`, 'PATCH', { enabled })); }} />{p.enabled ? 'On' : 'Off'}</label></td>
+						<td><label class="flex items-center gap-2"><input type="checkbox" disabled={!p.can_edit} checked={p.enabled} onchange={(e) => { const enabled = e.currentTarget.checked; run(() => api(`/providers/${p.id}`, 'PATCH', { enabled })); }} />{p.enabled ? 'On' : 'Off'}</label></td>
 						<td class="text-right whitespace-nowrap">
+							{#if p.can_edit}
 							<button class="icon-btn" disabled={syncing === p.id} onclick={() => sync(p)} aria-label="Refresh models for {p.name}" title="Refresh models"><RefreshCw size={16} class={syncing === p.id ? 'animate-spin' : ''} /></button>
 							<button class="icon-btn" onclick={() => edit(p)} aria-label="Edit {p.name}" title="Edit"><Pencil size={16} /></button>
 							<button class="icon-btn" onclick={() => (removing = p)} aria-label="Delete {p.name}" title="Delete"><Trash2 size={16} /></button>
+							{/if}
 						</td>
 					</tr>
 				{/each}
@@ -80,7 +82,7 @@
 	</div>
 {/if}
 
-{#if showForm}<ProviderForm orgs={data.status.orgs ?? []} provider={editing} onclose={() => (showForm = false)} onsaved={saved} />{/if}
+{#if showForm}<ProviderForm places={data.places} limited={!data.me.isAdmin} provider={editing} onclose={() => (showForm = false)} onsaved={saved} />{/if}
 
 {#if viewing}<ModelPrices provider={viewing} onclose={() => (viewing = null)} />{/if}
 

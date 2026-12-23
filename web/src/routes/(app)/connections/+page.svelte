@@ -60,7 +60,7 @@
 {:else}
 	<div class="panel mb-6 p-10 text-center">
 		<p class="font-medium">No MCP servers yet</p>
-		<p class="mt-1 text-muted">{#if data.me.isAdmin}<a class="text-accent underline underline-offset-2" href="/mcp-servers">Add one</a> to offer its tools here.{:else}An administrator can add them.{/if}</p>
+		<p class="mt-1 text-muted">{#if data.me.can('services')}<a class="text-accent underline underline-offset-2" href="/mcp-servers">Add one</a> to offer its tools here.{:else}An administrator can add them.{/if}</p>
 	</div>
 {/if}
 

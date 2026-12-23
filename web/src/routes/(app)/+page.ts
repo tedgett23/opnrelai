@@ -8,7 +8,7 @@ export const load: PageLoad = async ({ fetch, parent, url }) => {
 	const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
 	if (!me.org) return { providers: [], keys: [], models: [], stats: null, range };
 	const [providers, keys, models, stats] = await Promise.all([
-		me.isAdmin ? api<Provider[]>('/providers', 'GET', undefined, fetch) : null,
+		me.can('services') ? api<Provider[]>('/providers', 'GET', undefined, fetch) : null,
 		api<Key[]>('/keys', 'GET', undefined, fetch),
 		api<{ routes: string[]; models: string[] }>('/models', 'GET', undefined, fetch),
 		api<Stats>(`/stats?${new URLSearchParams({ range, tz })}`, 'GET', undefined, fetch)

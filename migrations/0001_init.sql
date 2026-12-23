@@ -28,24 +28,6 @@ create table orgs (
     created_at  timestamptz not null default now()
 );
 
-create table users (
-    id            uuid primary key,
-    email         text not null,
-    name          text not null default '',
-    password_hash text,                              -- null for users who only sign in with SSO
-    is_admin      boolean not null default false,    -- administers the whole install
-    disabled      boolean not null default false,
-    created_at    timestamptz not null default now()
-);
-create unique index users_email_key on users (lower(email));
-
--- Named sets of permissions, for org members who need more than their own keys but less than everything.
-create table roles (
-    id          uuid primary key,
-    name        text not null unique,
-    permissions text[] not null
-);
-
 -- Places people can sign in with, besides a password.
 create table sso_connections (
     id           uuid primary key,
@@ -60,6 +42,26 @@ create table sso_connections (
     enabled      boolean not null default true,
     sample_enc   bytea,                         -- claims from the last test, to try rules on
     created_at   timestamptz not null default now()
+);
+
+create table users (
+    id            uuid primary key,
+    email         text not null,
+    name          text not null default '',
+    password_hash text,                              -- null for users who only sign in with SSO
+    is_admin      boolean not null default false,    -- a global admin, over every org
+    -- the connection that made them one, and may undo it; null if it was done by hand
+    admin_sso_id  uuid references sso_connections on delete set null,
+    disabled      boolean not null default false,
+    created_at    timestamptz not null default now()
+);
+create unique index users_email_key on users (lower(email));
+
+-- Named sets of permissions, for org members who need more than their own keys but less than everything.
+create table roles (
+    id          uuid primary key,
+    name        text not null unique,
+    permissions text[] not null
 );
 
 create table org_members (
@@ -99,12 +101,12 @@ create table team_members (
 );
 create index team_members_user on team_members (user_id);
 
--- Members of a group get a place in an org, or in one of its teams.
+-- Members of a group get a place in an org, or in one of its teams. Without an org, they become global admins.
 create table sso_rules (
     connection_id uuid not null references sso_connections on delete cascade,
     position      int not null,
     group_name    text not null,                -- `*` is a wildcard, and alone it matches everyone
-    org_id        uuid not null references orgs on delete cascade,
+    org_id        uuid references orgs on delete cascade,
     team_id       uuid,
     role          text not null check (role in ('admin', 'member')),
     role_id       uuid references roles on delete set null,
@@ -113,6 +115,7 @@ create table sso_rules (
     primary key (connection_id, position),
     check (team_id is null or role_id is null),
     check (not team_from_group or (team_id is null and role_id is null)),
+    check (org_id is not null or (team_id is null and role_id is null and not team_from_group and role = 'admin')),
     foreign key (org_id, team_id) references teams (org_id, id) on delete cascade
 );
 
@@ -159,9 +162,13 @@ create table sign_in_tries (
 );
 create index sign_in_tries_end on sign_in_tries (ends_at);
 
+-- Providers, routes and MCP servers are for everyone, or for those in `grants`. `owner_id` is the org
+-- whose admins added it and may change it; null if a global admin did. used_by.rs checks that
+-- nobody is given two of the same name.
 create table providers (
     id              uuid primary key,
-    org_id          uuid references orgs on delete cascade,   -- null: shared by every org
+    owner_id        uuid references orgs on delete set null,
+    everyone        boolean not null default true,
     name            text not null check (name ~ '^[a-z0-9][a-z0-9._-]{0,62}$'),
     kind            text not null check (kind in (
         'openai', 'anthropic', 'gemini', 'azure', 'bedrock', 'openrouter', 'groq', 'mistral', 'deepseek', 'xai',
@@ -170,8 +177,7 @@ create table providers (
     enabled         boolean not null default true,
     forward_headers text[] not null default '{}',
     models          text[] not null default '{}',             -- named by hand; empty: ask the provider
-    created_at      timestamptz not null default now(),
-    unique nulls not distinct (org_id, name)
+    created_at      timestamptz not null default now()
 );
 
 create table provider_keys (
@@ -217,10 +223,10 @@ create table refreshes (
 -- traffic by weight; the next tier is used when every target in this one fails.
 create table routes (
     id         uuid primary key,
-    org_id     uuid references orgs on delete cascade,        -- null: shared by every org
+    owner_id   uuid references orgs on delete set null,
+    everyone   boolean not null default true,
     name       text not null,
-    created_at timestamptz not null default now(),
-    unique nulls not distinct (org_id, name)
+    created_at timestamptz not null default now()
 );
 
 create table route_targets (
@@ -278,7 +284,8 @@ create table limits (
 -- MCP servers whose tools are offered through /mcp.
 create table mcp_servers (
     id              uuid primary key,
-    org_id          uuid references orgs on delete cascade,   -- null: shared by every org
+    owner_id        uuid references orgs on delete set null,
+    everyone        boolean not null default true,
     -- no underscores, so `server__tool` can only be read one way
     name            text not null check (name ~ '^[a-z0-9][a-z0-9-]{0,30}$'),
     url             text not null,
@@ -295,8 +302,7 @@ create table mcp_servers (
     version         text,                                     -- of MCP, as last seen
     capabilities    jsonb not null default '{}',
     instructions    text,
-    created_at      timestamptz not null default now(),
-    unique nulls not distinct (org_id, name)
+    created_at      timestamptz not null default now()
 );
 
 create table mcp_tools (
@@ -343,6 +349,20 @@ create table mcp_sessions (
     primary key (scope, server_id)
 );
 create index mcp_sessions_used on mcp_sessions (used_at);
+
+-- Who may use a provider, route or MCP server that is not for everyone: an org, or one of its teams.
+create table grants (
+    provider_id uuid references providers on delete cascade,
+    route_id    uuid references routes on delete cascade,
+    server_id   uuid references mcp_servers on delete cascade,
+    org_id      uuid not null references orgs on delete cascade,
+    team_id     uuid,                                         -- null: everyone in the org
+    check (num_nonnulls(provider_id, route_id, server_id) = 1),
+    unique nulls not distinct (provider_id, route_id, server_id, org_id, team_id),
+    foreign key (org_id, team_id) references teams (org_id, id) on delete cascade
+);
+create index grants_route on grants (route_id);
+create index grants_server on grants (server_id);
 
 -- What all nodes together have used. Periods follow the UTC calendar.
 create table limit_usage (
@@ -412,9 +432,11 @@ create trigger bump after insert or update or delete on routes          for each
 create trigger bump after insert or update or delete on route_targets   for each statement execute function bump_config();
 create trigger bump after insert or update or delete on mcp_servers     for each statement execute function bump_config();
 create trigger bump after insert or update or delete on mcp_tools       for each statement execute function bump_config();
+create trigger bump after insert or update or delete on grants          for each statement execute function bump_config();
 create trigger bump after insert or update or delete on orgs            for each statement execute function bump_config();
 create trigger bump after insert or update or delete on teams           for each statement execute function bump_config();
 create trigger bump after insert or update or delete on org_members     for each statement execute function bump_config();
+create trigger bump after insert or update or delete on team_members    for each statement execute function bump_config();
 create trigger bump after insert or update or delete on limits          for each statement execute function bump_config();
 create trigger bump after insert or update or delete on virtual_keys    for each statement execute function bump_config();
 -- Disabling or deleting a user must also switch off the keys they own.

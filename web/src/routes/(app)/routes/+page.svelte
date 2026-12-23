@@ -2,11 +2,11 @@
 	import { invalidateAll } from '$app/navigation';
 	import { api, message, share, type Route, type Target } from '#lib/api.ts';
 	import Modal from '#lib/components/Modal.svelte';
+	import UsedByNote from '#lib/components/UsedByNote.svelte';
 	import { Pencil, Plus, Trash2 } from '@lucide/svelte';
 	import RouteForm from './RouteForm.svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
-	const orgName = (id: string | null) => data.status.orgs?.find((o) => o.id === id)?.name;
 
 	let editing = $state<Route | null>(null), showForm = $state(false);
 	let removing = $state<Route | null>(null), notice = $state('');
@@ -51,11 +51,13 @@
 			<tbody>
 				{#each data.routes as r (r.id)}
 					<tr>
-						<td class="align-top font-medium break-all">{r.name}{#if r.org_id}<span class="block text-xs font-normal text-muted">Only {orgName(r.org_id)}</span>{/if}</td>
-						<td class="break-all">{#each steps(r) as s, i (i)}<p class={i ? 'text-muted' : ''}>{i ? 'Then ' : ''}{describe(s)}</p>{:else}<p class="text-danger">No targets left. Its providers were deleted.</p>{/each}</td>
+						<td class="align-top font-medium break-all">{r.name}<UsedByNote places={data.places} value={r.used_by} owner={r.owner_id} canEdit={r.can_edit} /></td>
+						<td class="break-all">{#each steps(r) as s, i (i)}<p class={i ? 'text-muted' : ''}>{i ? 'Then ' : ''}{describe(s)}</p>{:else}{#if r.can_edit}<p class="text-danger">No targets left. Its providers were deleted.</p>{/if}{/each}</td>
 						<td class="text-right whitespace-nowrap">
+							{#if r.can_edit}
 							<button class="icon-btn" onclick={() => edit(r)} aria-label="Edit {r.name}" title="Edit"><Pencil size={16} /></button>
 							<button class="icon-btn" onclick={() => (removing = r)} aria-label="Delete {r.name}" title="Delete"><Trash2 size={16} /></button>
+							{/if}
 						</td>
 					</tr>
 				{/each}
@@ -70,7 +72,7 @@
 	</div>
 {/if}
 
-{#if showForm}<RouteForm orgs={data.status.orgs ?? []} route={editing} providers={data.providers} onclose={() => (showForm = false)} onsaved={saved} />{/if}
+{#if showForm}<RouteForm places={data.places} limited={!data.me.isAdmin} route={editing} providers={data.providers} onclose={() => (showForm = false)} onsaved={saved} />{/if}
 {#if removing}
 	<Modal title="Delete {removing.name}?" onclose={() => (removing = null)}>
 		<p>Apps that ask for this model name will start failing.</p>

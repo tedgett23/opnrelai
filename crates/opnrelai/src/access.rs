@@ -1,5 +1,5 @@
 //! Who may do what in the admin API, and the record of what they did.
-use crate::{auth, error::ApiError, state::AppState};
+use crate::{auth, error::ApiError, state::AppState, used_by::Who};
 use axum::extract::{FromRequestParts, Query};
 use http::request::Parts;
 use serde::{Deserialize, Serialize};
@@ -26,9 +26,12 @@ pub enum Perm {
     Settings,
     /// Read the audit log.
     Audit,
+    /// Add providers, routes and MCP servers for the org.
+    Services,
 }
 
-const ALL: [Perm; 7] = [Perm::Keys, Perm::People, Perm::Limits, Perm::Logs, Perm::Content, Perm::Settings, Perm::Audit];
+const ALL: [Perm; 8] =
+    [Perm::Keys, Perm::People, Perm::Limits, Perm::Logs, Perm::Content, Perm::Settings, Perm::Audit, Perm::Services];
 
 /// What running a team includes, for that team.
 const TEAM_ADMIN: [Perm; 5] = [Perm::Keys, Perm::People, Perm::Limits, Perm::Logs, Perm::Content];
@@ -112,7 +115,7 @@ impl FromRequestParts<AppState> for Admin {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let actor = Actor::from_request_parts(parts, state).await?;
         if !actor.user.is_admin {
-            return Err(ApiError::Forbidden("Only administrators can do this"));
+            return Err(ApiError::Forbidden("Only global admins can do this"));
         }
         Ok(Self(actor))
     }
@@ -128,6 +131,10 @@ pub struct Member {
 const NOT_ALLOWED: ApiError = ApiError::Forbidden("You do not have permission to do this");
 
 impl Member {
+    pub fn who(&self) -> Who {
+        Who { org: self.org, teams: self.actor.teams.keys().copied().collect() }
+    }
+
     pub fn need(&self, p: Perm) -> Result<(), ApiError> {
         if self.perms.has(p) { Ok(()) } else { Err(NOT_ALLOWED) }
     }

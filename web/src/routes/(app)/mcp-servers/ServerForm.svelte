@@ -1,10 +1,10 @@
 <script lang="ts">
-	import { api, message, SENSITIVE, type McpAuth, type McpServer, type OrgRef } from '#lib/api.ts';
+	import { api, message, SENSITIVE, type McpAuth, type McpServer, type Place, type UsedBy } from '#lib/api.ts';
 	import Modal from '#lib/components/Modal.svelte';
-	import OrgSelect from '#lib/components/OrgSelect.svelte';
+	import UsedByEdit from '#lib/components/UsedBy.svelte';
 	import { Plus, TriangleAlert, X } from '@lucide/svelte';
-	let { server, orgs, onclose, onsaved }: {
-		orgs: OrgRef[];
+	let { server, places, limited, onclose, onsaved }: {
+		places: Place[]; limited: boolean;
 		server: McpServer | null;
 		onclose: () => void;
 		onsaved: (warning: string | null) => void;
@@ -19,7 +19,8 @@
 		['shared', 'Shared account', 'You sign in once with OAuth, for everyone'],
 		['personal', 'Personal accounts', 'Each person signs in with OAuth']
 	];
-	let orgId = $state<string | null>(null);
+	// svelte-ignore state_referenced_locally
+	let usedBy = $state<UsedBy>(start ? { ...start.used_by, places: [...start.used_by.places] } : limited ? { everyone: false, places: [{ org_id: places[0].id, team_id: null }] } : { everyone: true, places: [] });
 	let name = $state(start?.name ?? ''), url = $state(start?.url ?? '');
 	let auth = $state<McpAuth>(start?.auth ?? 'none');
 	type Row = { n: number; name: string; value: string; stored: boolean };
@@ -44,13 +45,13 @@
 		busy = true;
 		error = '';
 		const body = {
-			name, url, auth,
+			name, url, auth, used_by: usedBy,
 			...(auth === 'headers' && { headers: fixed.filter((h) => h.name.trim()).map((h) => ({ name: h.name, value: h.value || null })) }),
 			...(oauth && { client_id: clientId, client_secret: clientSecret || null }),
 			code_mode: codeMode, forward_headers: list, acknowledge_sensitive: acknowledged
 		};
 		try {
-			const res = await api<{ warning: string | null }>(start ? `/mcp/servers/${start.id}` : '/mcp/servers', start ? 'PATCH' : 'POST', start ? body : { ...body, org_id: orgId });
+			const res = await api<{ warning: string | null }>(start ? `/mcp/servers/${start.id}` : '/mcp/servers', start ? 'PATCH' : 'POST', body);
 			onsaved(res.warning);
 		} catch (err) {
 			error = message(err);
@@ -67,9 +68,7 @@
 			<p class="hint" id="s-name-hint">{#if codeMode}Scripts call its tools as <code>{(name || 'name').replaceAll('-', '_')}.tool()</code>.{:else}Its tools are called <code>{name || 'name'}__tool</code>.{/if}</p>
 		</div>
 		<div><label class="label" for="s-url">Address</label><input id="s-url" class="field" type="url" required placeholder="https://example.com/mcp" aria-describedby="s-url-hint" bind:value={url} /><p class="hint" id="s-url-hint">The server must use streamable HTTP. Every MCP version since 2025-03-26 works.</p></div>
-		{#if !start && orgs.length > 1}
-			<div><label class="label" for="s-org">Used by</label><OrgSelect id="s-org" {orgs} value={orgId} onchange={(v) => (orgId = v)} /></div>
-		{/if}
+		<UsedByEdit {places} {limited} bind:value={usedBy} />
 		<fieldset class="grid gap-2 sm:grid-cols-2">
 			<legend class="label">Sign-in</legend>
 			{#each AUTH as [value, label, hint] (value)}

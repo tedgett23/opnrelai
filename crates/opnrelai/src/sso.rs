@@ -40,7 +40,8 @@ const GOOGLE: &str = "https://accounts.google.com";
 #[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Rule {
     group_name: String,
-    org_id: Uuid,
+    /// Without one, the rule makes global admins.
+    org_id: Option<Uuid>,
     /// Without one, the rule is about the org itself.
     team_id: Option<Uuid>,
     role: String,
@@ -53,6 +54,8 @@ pub struct Rule {
 /// Where someone's groups say they belong.
 #[derive(Debug, Default, PartialEq, Serialize)]
 struct Places {
+    /// A global admin.
+    install: bool,
     orgs: Vec<OrgPlace>,
     teams: Vec<TeamPlace>,
     /// Teams that have to be made first.
@@ -63,9 +66,9 @@ struct Places {
 }
 
 impl Places {
-    fn join(&mut self, r: &Rule, team_id: Uuid) {
+    fn join(&mut self, r: &Rule, org_id: Uuid, team_id: Uuid) {
         if !self.teams.iter().any(|t| t.team_id == team_id) {
-            self.teams.push(TeamPlace { org_id: r.org_id, team_id, role: r.role.clone() });
+            self.teams.push(TeamPlace { org_id, team_id, role: r.role.clone() });
         }
     }
 }
@@ -102,7 +105,7 @@ struct Teams {
 
 impl Teams {
     async fn load(state: &AppState, connection: Option<Uuid>, rules: &[Rule]) -> Result<Self> {
-        let orgs: Vec<Uuid> = rules.iter().filter(|r| r.team_from_group).map(|r| r.org_id).collect();
+        let orgs: Vec<Uuid> = rules.iter().filter(|r| r.team_from_group).filter_map(|r| r.org_id).collect();
         if orgs.is_empty() {
             return Ok(Self::default());
         }
@@ -137,25 +140,30 @@ fn can_name_team(group: &str) -> bool {
 fn places(rules: &[Rule], groups: &[String], teams: &Teams) -> Places {
     let mut out = Places::default();
     for r in rules {
+        let Some(org_id) = r.org_id else {
+            // No wildcards for something this powerful.
+            out.install |= groups.contains(&r.group_name);
+            continue;
+        };
         if r.team_from_group {
             for g in groups.iter().filter(|g| glob(&r.group_name, g) && can_name_team(g)) {
-                let team = teams.find(r.org_id, g);
+                let team = teams.find(org_id, g);
                 match team {
-                    Some(team_id) => out.join(r, team_id),
-                    None if !out.new_teams.iter().any(|t| t.org_id == r.org_id && same_name(&t.name, g)) => {
-                        out.new_teams.push(NewTeam { org_id: r.org_id, name: g.clone(), role: r.role.clone() });
+                    Some(team_id) => out.join(r, org_id, team_id),
+                    None if !out.new_teams.iter().any(|t| t.org_id == org_id && same_name(&t.name, g)) => {
+                        out.new_teams.push(NewTeam { org_id, name: g.clone(), role: r.role.clone() });
                     }
                     None => {}
                 }
                 if let Some(team) = team {
-                    out.stand_for.push((r.org_id, g.clone(), team));
+                    out.stand_for.push((org_id, g.clone(), team));
                 }
             }
         } else if r.group_name == "*" || groups.iter().any(|g| glob(&r.group_name, g)) {
             match r.team_id {
-                Some(team_id) => out.join(r, team_id),
-                None if !out.orgs.iter().any(|o| o.org_id == r.org_id) => {
-                    out.orgs.push(OrgPlace { org_id: r.org_id, role: r.role.clone(), role_id: r.role_id });
+                Some(team_id) => out.join(r, org_id, team_id),
+                None if !out.orgs.iter().any(|o| o.org_id == org_id) => {
+                    out.orgs.push(OrgPlace { org_id, role: r.role.clone(), role_id: r.role_id });
                 }
                 None => {}
             }
@@ -411,7 +419,7 @@ pub async fn start(
     let person = match (req.purpose, user) {
         (Purpose::SignIn, _) => None,
         (Purpose::Test, Some(u)) if !u.is_admin => {
-            return Err(ApiError::Forbidden("Only administrators can do this"));
+            return Err(ApiError::Forbidden("Only global admins can do this"));
         }
         (_, Some(u)) => Some(u.id),
         (_, None) => return Err(ApiError::Unauthenticated),
@@ -649,9 +657,10 @@ async fn admit(state: &AppState, c: &Connection, claims: &Value) -> Result<Uuid>
             return Err(ApiError::Invalid("This account is switched off. Ask an administrator".into()));
         }
         // Whoever runs the provider could otherwise become an administrator here by naming one.
-        Some(k) if !k.linked && k.user.is_admin => {
+        // Not if a rule lets it make them anyway, and has just done so for this person.
+        Some(k) if !k.linked && k.user.is_admin && !wanted.install => {
             return Err(ApiError::Invalid(format!(
-                "This email address belongs to an install administrator. Sign in with your password, then connect {} on your account page",
+                "This email address belongs to a global admin. Sign in with your password, then connect {} on your account page",
                 c.name
             )));
         }
@@ -661,7 +670,7 @@ async fn admit(state: &AppState, c: &Connection, claims: &Value) -> Result<Uuid>
             }
             k.user
         }
-        None if wanted.orgs.is_empty() => return Err(ApiError::Invalid(NO_PLACE.into())),
+        None if wanted.orgs.is_empty() && !wanted.install => return Err(ApiError::Invalid(NO_PLACE.into())),
         None => {
             let email = email.clone().map_err(ApiError::Invalid)?;
             let user = User { id: Uuid::now_v7(), email: email.into(), name: name.clone(), is_admin: false };
@@ -690,6 +699,7 @@ async fn admit(state: &AppState, c: &Connection, claims: &Value) -> Result<Uuid>
     user.email = fresh.unwrap_or(user.email);
     make_teams(&mut tx, c, &user, &mut wanted).await?;
     place(&mut tx, c, &user, &wanted).await?;
+    user.is_admin = administer(&mut tx, c, &user, wanted.install).await?;
     let belongs: bool = sqlx::query_scalar("select exists(select 1 from org_members where user_id = $1)")
         .bind(user.id)
         .fetch_one(&mut *tx)
@@ -701,6 +711,41 @@ async fn admit(state: &AppState, c: &Connection, claims: &Value) -> Result<Uuid>
         return Err(ApiError::Invalid(NO_PLACE.into()));
     }
     Ok(user.id)
+}
+
+/// Makes someone a global admin, or undoes that if this connection did it. Answers with
+/// whether they are one now.
+async fn administer(tx: &mut PgConnection, c: &Connection, user: &User, wanted: bool) -> Result<bool> {
+    let ours: bool = sqlx::query_scalar("select admin_sso_id is not distinct from $2 from users where id = $1")
+        .bind(user.id)
+        .bind(c.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if wanted == user.is_admin || !wanted && !ours {
+        return Ok(user.is_admin);
+    }
+    if !wanted {
+        // Two administrators losing it at the same moment would leave none.
+        sqlx::query("lock table users in share row exclusive mode").execute(&mut *tx).await?;
+        let others: bool =
+            sqlx::query_scalar("select exists(select 1 from users where is_admin and not disabled and id <> $1)")
+                .bind(user.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !others {
+            tracing::warn!(connection = c.name, "kept the last global admin, whose groups no longer say so");
+            return Ok(true);
+        }
+    }
+    sqlx::query("update users set is_admin = $2, admin_sso_id = $3 where id = $1")
+        .bind(user.id)
+        .bind(wanted)
+        .bind(wanted.then_some(c.id))
+        .execute(&mut *tx)
+        .await?;
+    let details = json!({ "is_admin": wanted, "sign_in": c.name });
+    audit(tx, user, None, "user.update", &user.email, details).await?;
+    Ok(wanted)
 }
 
 /// Makes the teams that are missing, and remembers which group each team stands for.
@@ -910,13 +955,7 @@ const SELECT: &str = "select c.id, c.name, c.issuer, c.client_id, c.secret_enc i
 /// With the orgs and teams that rules can lead to.
 pub async fn list(State(state): State<AppState>, _: Admin) -> Result<Json<Value>> {
     let connections: Vec<View> = sqlx::query_as(SELECT).fetch_all(&state.db).await?;
-    let orgs: Value = sqlx::query_scalar(
-        "select coalesce(jsonb_agg(jsonb_build_object('id', o.id, 'name', o.name, 'teams',
-            (select coalesce(jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name) order by lower(t.name)), '[]')
-             from teams t where t.org_id = o.id)) order by o.created_at, o.id), '[]') from orgs o",
-    )
-    .fetch_one(&state.db)
-    .await?;
+    let orgs = crate::used_by::places(&state.db, None).await?;
     Ok(Json(json!({ "connections": connections, "orgs": orgs })))
 }
 
@@ -964,6 +1003,14 @@ impl Edit {
             if r.group_name.is_empty() {
                 return bad("Enter a group in every rule, or * for everyone");
             }
+            if r.org_id.is_none() {
+                if r.group_name.contains('*') {
+                    return bad("A rule for global admins needs the exact name of a group");
+                }
+                if r.role != "admin" || r.role_id.is_some() || r.team_id.is_some() || r.team_from_group {
+                    return bad("Choose an organization for this rule");
+                }
+            }
             if !matches!(r.role.as_str(), "admin" | "member") {
                 return bad("Unknown role");
             }
@@ -978,7 +1025,9 @@ impl Edit {
     }
 
     fn details(&self) -> Value {
+        let install = self.rules.iter().filter(|r| r.org_id.is_none()).map(|r| r.group_name.as_str());
         json!({
+            "install_admins": install.collect::<Vec<_>>(),
             "issuer": self.terms.issuer, "enabled": self.enabled, "trust_email": self.terms.trust_email,
             "domains": self.terms.domains, "groups": self.rules.iter().map(|r| r.group_name.as_str()).collect::<Vec<_>>(),
         })
@@ -1123,7 +1172,7 @@ pub async fn try_rules(State(state): State<AppState>, _: Admin, Json(req): Json<
         [req.terms.email(&claims).err(), req.terms.check_domain(&claims).err()].into_iter().flatten().collect();
     if groups_left_out(&claims, &req.terms.groups_claim) {
         problems.push("The provider left out the groups because there are too many".into());
-    } else if places.orgs.is_empty() {
+    } else if places.orgs.is_empty() && !places.install {
         problems.push("No rule matches, so a new person would be turned away".into());
     }
     Ok(Json(json!({
@@ -1205,7 +1254,7 @@ mod tests {
     fn rule(group: &str, org: u128, team: Option<u128>, role: &str) -> Rule {
         Rule {
             group_name: group.into(),
-            org_id: Uuid::from_u128(org),
+            org_id: Some(Uuid::from_u128(org)),
             team_id: team.map(Uuid::from_u128),
             role: role.into(),
             role_id: None,
@@ -1236,6 +1285,18 @@ mod tests {
         assert_eq!(summary(&rules[..1], &["eng"]), "1:member 1/10:member", "a team brings its org");
         assert_eq!(summary(&rules[4..], &["ops-eu"]), "2:member 2/20:member");
         assert_eq!(summary(&rules[..3], &["Eng", "engineers"]), "", "names must match exactly");
+    }
+
+    #[test]
+    fn global_admins_are_named_exactly() {
+        let root = |group: &str| Rule { org_id: None, ..rule(group, 0, None, "admin") };
+        let run = |group: &str, groups: &[&str]| {
+            places(&[root(group)], &groups.iter().map(|g| g.to_string()).collect::<Vec<_>>(), &Teams::default())
+        };
+        assert_eq!(run("root", &["x", "root"]), Places { install: true, ..Places::default() });
+        for (group, groups) in [("root", &["Root", "roots"][..]), ("*", &["x"]), ("r*", &["root"]), ("root", &[])] {
+            assert!(!run(group, groups).install, "{group}");
+        }
     }
 
     #[test]

@@ -105,7 +105,7 @@ fn can_chat(model: &str) -> bool {
 
 /// How many tokens a model can read, if that is known.
 fn context_of(snap: &Snapshot, key: &VirtualKey, model: &str) -> Option<i64> {
-    let route = snap.resolve(key.org_id, &key.access, model).ok()?;
+    let route = snap.resolve(&key.who, &key.access, model).ok()?;
     // Any of a route's targets may answer.
     let sizes: Option<Vec<i64>> =
         route.tiers.iter().flatten().map(|t| t.provider.contexts.get(&t.model).copied()).collect();
@@ -114,7 +114,7 @@ fn context_of(snap: &Snapshot, key: &VirtualKey, model: &str) -> Option<i64> {
 
 /// How much a model can be told to think. All of a route's targets have to agree.
 fn thinking_of(snap: &Snapshot, key: &VirtualKey, model: &str) -> Option<Thinking> {
-    let route = snap.resolve(key.org_id, &key.access, model).ok()?;
+    let route = snap.resolve(&key.who, &key.access, model).ok()?;
     let mut all = route.tiers.iter().flatten().map(|t| t.provider.thinking.get(&t.model));
     let first = all.next()??;
     all.all(|t| t == Some(first)).then(|| first.clone())
@@ -124,7 +124,7 @@ async fn options(State(state): State<AppState>, m: Member) -> Result<Json<Value>
     check_member(&m)?;
     let snap = state.snapshot.load_full();
     let key = Arc::new(key_for(&snap, &m));
-    let (routes, models) = snap.models_for(m.org, &key.access);
+    let (routes, models) = snap.models_for(&key.who, &key.access);
     let context = |id: &str| context_of(&snap, &key, id);
     let thinking = |id: &str| thinking_of(&snap, &key, id);
     let mut all: Vec<Value> = routes
@@ -755,7 +755,7 @@ impl Run {
 
     /// Ollama only says how much a model can read while it runs.
     async fn learn_context(&self, snap: &Snapshot, key: &VirtualKey) {
-        let Ok(route) = snap.resolve(key.org_id, &key.access, &self.model) else { return };
+        let Ok(route) = snap.resolve(&key.who, &key.access, &self.model) else { return };
         let mut news = false;
         for t in route.tiers.iter().flatten().filter(|t| t.provider.kind == Kind::Ollama) {
             match learn_context(&self.state, &t.provider, &t.model).await {
@@ -1044,7 +1044,7 @@ fn caches(snap: &Snapshot, key: &VirtualKey, model: &str) -> bool {
         Kind::OpenRouter => model.starts_with("anthropic/"),
         _ => kind.is_claude(model),
     };
-    snap.resolve(key.org_id, &key.access, model)
+    snap.resolve(&key.who, &key.access, model)
         .is_ok_and(|r| r.tiers.iter().flatten().all(|t| claude(t.provider.kind, &t.model)))
 }
 

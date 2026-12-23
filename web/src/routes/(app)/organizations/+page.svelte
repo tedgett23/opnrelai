@@ -69,8 +69,8 @@
 	</Modal>
 {/if}
 {#if editing}
-	<AccessForm title="Edit {editing.name}" path="/orgs/{editing.id}" name={editing.name} access={editing} above="Everything in this install" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
+	<AccessForm title="Edit {editing.name}" path="/orgs/{editing.id}" name={editing.name} access={editing} above="Everything shared with this organization" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
 {/if}
 {#if removing}
-	<Confirm title="Delete {removing.name}?" text="Its teams, keys, providers and routes are deleted, and apps using its keys lose access right away. People keep their accounts." action="Delete organization" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />
+	<Confirm title="Delete {removing.name}?" text="Its teams and keys are deleted, and apps using its keys lose access right away. People keep their accounts. Providers, routes and MCP servers that only it could use are kept, but nobody can use them until you choose who may." action="Delete organization" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />
 {/if}

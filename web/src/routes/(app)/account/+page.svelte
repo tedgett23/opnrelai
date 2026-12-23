@@ -58,4 +58,4 @@
 		{#if done}<p class="text-accent" role="status">Password changed.</p>{/if}
 		<button class="btn btn-primary" disabled={busy}>Change password</button>
 	</form>
-</section>{:else}<p class="text-muted">You have no password. An install administrator can give you a link to choose one.</p>{/if}
+</section>{:else}<p class="text-muted">You have no password. A global admin can give you a link to choose one.</p>{/if}

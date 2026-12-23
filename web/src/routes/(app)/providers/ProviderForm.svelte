@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { api, message, SENSITIVE, type Kind, type OrgRef, type Provider } from '#lib/api.ts';
+	import { api, message, SENSITIVE, type Kind, type Place, type Provider, type UsedBy } from '#lib/api.ts';
 	import Modal from '#lib/components/Modal.svelte';
-	import OrgSelect from '#lib/components/OrgSelect.svelte';
+	import UsedByEdit from '#lib/components/UsedBy.svelte';
 	import Select from '#lib/components/Select.svelte';
 	import { Plus, TriangleAlert, X } from '@lucide/svelte';
-	let { provider, orgs, onclose, onsaved }: {
-		orgs: OrgRef[];
+	let { provider, places, limited, onclose, onsaved }: {
+		places: Place[]; limited: boolean;
 		provider: Provider | null;
 		onclose: () => void;
 		onsaved: (warning: string | null) => void;
@@ -37,7 +37,8 @@
 		ollama: ['Address', 'http://10.0.0.5:11434', 'As seen from the server OpnRelAI runs on.'],
 		custom: ['Base URL', 'http://10.0.0.5:8000/v1', 'Anything that speaks the OpenAI API.']
 	};
-	let orgId = $state<string | null>(null);
+	// svelte-ignore state_referenced_locally
+	let usedBy = $state<UsedBy>(start ? { ...start.used_by, places: [...start.used_by.places] } : limited ? { everyone: false, places: [{ org_id: places[0].id, team_id: null }] } : { everyone: true, places: [] });
 	let kind = $state<Kind>(start?.kind ?? 'openai');
 	let name = $state(start?.name ?? 'openai');
 	let baseUrl = $state(start?.base_url ?? '');
@@ -68,13 +69,13 @@
 		e.preventDefault();
 		busy = true;
 		error = '';
-		const body = { name, keys: keys.filter((k) => k.id || k.key.trim()).map(({ id, key, weight }) => ({ id, key, weight })), forward_headers: list, acknowledge_sensitive: acknowledged, models: models.split(/[\n,]+/).map((m) => m.trim()).filter(Boolean) };
+		const body = { name, used_by: usedBy, keys: keys.filter((k) => k.id || k.key.trim()).map(({ id, key, weight }) => ({ id, key, weight })), forward_headers: list, acknowledge_sensitive: acknowledged, models: models.split(/[\n,]+/).map((m) => m.trim()).filter(Boolean) };
 		try {
 			if (start) {
 				await api(`/providers/${start.id}`, 'PATCH', { ...body, base_url: baseUrl });
 				onsaved(null);
 			} else {
-				const res = await api<{ warning: string | null }>('/providers', 'POST', { ...body, org_id: orgId, kind, base_url: kind === 'bedrock' ? `https://bedrock-mantle.${region.trim()}.api.aws/v1` : baseUrl });
+				const res = await api<{ warning: string | null }>('/providers', 'POST', { ...body, kind, base_url: kind === 'bedrock' ? `https://bedrock-mantle.${region.trim()}.api.aws/v1` : baseUrl });
 				onsaved(res.warning);
 			}
 		} catch (err) {
@@ -117,9 +118,7 @@
 				<p class="hint" id="p-models-hint">{kind === 'azure' ? 'One name per line. Azure does not list them. Prices are found if a deployment has the name of its model.' : 'One name per line, if the endpoint cannot list them itself.'}</p>
 			</div>
 		{/if}
-		{#if !start && orgs.length > 1}
-			<div><label class="label" for="org">Used by</label><OrgSelect id="org" {orgs} value={orgId} onchange={(v) => (orgId = v)} /></div>
-		{/if}
+		<UsedByEdit {places} {limited} bind:value={usedBy} />
 		<fieldset>
 			<legend class="label">API keys</legend>
 			<div class="space-y-2">

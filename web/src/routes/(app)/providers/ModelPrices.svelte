@@ -69,7 +69,7 @@
 	{:else}
 		<div class="mb-3 flex gap-2">
 			<input class="field" type="search" placeholder="Find a model" aria-label="Find a model" bind:value={q} />
-			<button class="btn" onclick={() => edit(null)}><Plus size={14} />Price another model</button>
+			{#if provider.can_edit}<button class="btn" onclick={() => edit(null)}><Plus size={14} />Price another model</button>{/if}
 		</div>
 		{#if error}<p class="text-danger" role="alert">{error}</p>{/if}
 		{#if models && found.length}
@@ -81,7 +81,7 @@
 							<tr>
 								<td class="py-2 font-mono text-xs break-all">{m.model}{#if m.source === 'custom'}<span class="ml-2 font-sans text-muted">Your price{m.first ? ', always used' : ''}</span>{:else if m.source === 'list'}<span class="ml-2 font-sans text-muted">Public price list</span>{/if}</td>
 								<td class="py-2 text-right">{usd(m.price?.input)}</td><td class="py-2 text-right">{usd(m.price?.output)}</td>
-								<td class="py-2 text-right"><button class="icon-btn" onclick={() => edit(m)} aria-label="Edit the price of {m.model}" title="Edit price"><Pencil size={14} /></button></td>
+								<td class="py-2 text-right">{#if provider.can_edit}<button class="icon-btn" onclick={() => edit(m)} aria-label="Edit the price of {m.model}" title="Edit price"><Pencil size={14} /></button>{/if}</td>
 							</tr>
 						{/each}
 					</tbody>

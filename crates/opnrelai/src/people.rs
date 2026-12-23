@@ -260,7 +260,7 @@ pub async fn delete_team(State(state): State<AppState>, m: Member, Path(id): Pat
     .await?;
     if let Some(name) = used {
         return Err(ApiError::Invalid(format!(
-            "A single sign-on rule of {name} puts people in this team. An install administrator has to change it first"
+            "A single sign-on rule of {name} puts people in this team. A global admin has to change it first"
         )));
     }
     let mut tx = state.db.begin().await?;
@@ -316,6 +316,7 @@ pub async fn put_team_member(
     let details = json!({ "person": member.email, "role": req.role });
     audit(&mut tx, &m.actor.user, Some(m.org), "team.member", &team.name, details).await?;
     tx.commit().await?;
+    saved(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -566,7 +567,7 @@ pub async fn invite_member(State(state): State<AppState>, m: Member, Path(user):
     let member = find_member(&state, m.org, user).await?;
     m.need_all(member.perms())?;
     if !m.actor.user.is_admin && (!member.pending || member.is_admin || member.orgs > 1) {
-        return Err(ApiError::Forbidden("Ask an install administrator for this link"));
+        return Err(ApiError::Forbidden("Ask a global admin for this link"));
     }
     make_link(&state, &m.actor, Some(m.org), user, &member.email).await
 }
@@ -592,9 +593,12 @@ pub struct UserView {
     orgs: Vec<String>,
     /// What they sign in with, besides a password.
     sso: Vec<String>,
+    /// The connection that made them a global admin. Null when done by hand.
+    admin_sso: Option<String>,
 }
 
 const USER_SELECT: &str = "select u.id, u.email, u.name, u.is_admin, u.disabled,
+        (select c.name from sso_connections c where c.id = u.admin_sso_id) as admin_sso,
         u.password_hash is null and not exists (select 1 from sso_identities i where i.user_id = u.id) as pending,
         array(select c.name from sso_identities i join sso_connections c on c.id = i.connection_id where i.user_id = u.id order by c.created_at) as sso,
         array(select o.name from org_members m join orgs o on o.id = m.org_id where m.user_id = u.id order by lower(o.name)) as orgs
@@ -644,12 +648,15 @@ pub async fn update_user(
     let user = find_user(&state, id).await?;
     let mut tx = state.db.begin().await?;
     sqlx::query("lock table users in share row exclusive mode").execute(&mut *tx).await?;
-    sqlx::query("update users set is_admin = coalesce($2, is_admin), disabled = coalesce($3, disabled) where id = $1")
-        .bind(id)
-        .bind(req.is_admin)
-        .bind(req.disabled)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "update users set is_admin = coalesce($2, is_admin), disabled = coalesce($3, disabled),
+         admin_sso_id = case when $2 is null then admin_sso_id end where id = $1",
+    )
+    .bind(id)
+    .bind(req.is_admin)
+    .bind(req.disabled)
+    .execute(&mut *tx)
+    .await?;
     keep_an_admin(&mut tx).await?;
     let mut details = json!({});
     for (name, v) in [("is_admin", req.is_admin), ("disabled", req.disabled)] {
@@ -827,7 +834,7 @@ pub struct AuditQuery {
     q: String,
 }
 
-/// Install administrators also see what was done outside any org.
+/// Global admins also see what was done outside any org.
 pub async fn list_audit(State(state): State<AppState>, m: Member, Query(q): Query<AuditQuery>) -> Result<Json<Value>> {
     m.need(Perm::Audit)?;
     let mut rows: Vec<AuditRow> = sqlx::query_as(

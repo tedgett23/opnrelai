@@ -5,10 +5,11 @@ use super::{
     upstream::Caller,
 };
 use crate::{
-    access::{Actor, Admin, Member, audit},
+    access::{Actor, Member, Perm, audit},
     admin::{Result, check_headers, saved},
     error::ApiError,
     state::AppState,
+    used_by::{self, Manager, UsedBy, What},
 };
 use axum::{
     Json, Router,
@@ -37,8 +38,12 @@ pub fn router() -> Router<AppState> {
 #[derive(Serialize, sqlx::FromRow)]
 struct View {
     id: Uuid,
-    /// Null when every org may use it.
-    org_id: Option<Uuid>,
+    used_by: sqlx::types::Json<UsedBy>,
+    /// The org that added it. Null for a global admin.
+    owner_id: Option<Uuid>,
+    /// Whether the person asking may change it.
+    #[sqlx(skip)]
+    can_edit: bool,
     name: String,
     url: String,
     auth: String,
@@ -65,8 +70,10 @@ struct View {
 }
 
 const SELECT: &str =
-    "select s.id, s.org_id, s.name, s.url, s.auth, s.header_names, s.oauth_enc, s.enabled, s.code_mode, s.forward_headers,
+    "select s.id, s.owner_id, s.name, s.url, s.auth, s.header_names, s.oauth_enc, s.enabled, s.code_mode, s.forward_headers,
     s.version, s.created_at, t.checked_at, t.error,
+    jsonb_build_object('everyone', s.everyone, 'places', (select coalesce(jsonb_agg(jsonb_build_object(
+        'org_id', g.org_id, 'team_id', g.team_id) order by g.org_id, g.team_id), '[]') from grants g where g.server_id = s.id)) as used_by,
     (select count(*) from mcp_tools x where x.server_id = s.id) as tool_count,
     (select count(*) from mcp_tools x where x.server_id = s.id and x.name = any(s.disabled_tools)) as disabled_count,
     (select count(*) from mcp_tokens x where x.server_id = s.id and not x.broken) as connected
@@ -85,15 +92,40 @@ impl View {
         }
         self
     }
+
+    /// As this person may see it.
+    fn shown(mut self, m: &Manager) -> Option<Self> {
+        self.can_edit = m.edits(self.owner_id, &self.used_by);
+        if !self.can_edit {
+            self.url.clear();
+            self.header_names.clear();
+            self.forward_headers.clear();
+            (self.client_id, self.error) = (None, None);
+        }
+        let sees = m.sees(self.owner_id, &self.used_by);
+        m.narrow(&mut self.used_by);
+        sees.then_some(self)
+    }
+}
+
+/// Only for those who may change it.
+async fn own(state: &AppState, m: &Manager, id: Uuid) -> Result<View> {
+    let v = view(state, id).await?;
+    m.need_edit(v.owner_id, &v.used_by)?;
+    Ok(v)
+}
+
+async fn shown(state: &AppState, m: &Manager, id: Uuid) -> Result<View> {
+    view(state, id).await?.shown(m).ok_or(ApiError::NotFound)
 }
 
 async fn view(state: &AppState, id: Uuid) -> Result<View> {
     Ok(sqlx::query_as::<_, View>(SELECT).bind(id).fetch_one(&state.db).await?.complete(state))
 }
 
-async fn list(State(state): State<AppState>, _: Admin) -> Result<Json<Vec<View>>> {
+async fn list(State(state): State<AppState>, m: Manager) -> Result<Json<Vec<View>>> {
     let rows: Vec<View> = sqlx::query_as(SELECT).bind(None::<Uuid>).fetch_all(&state.db).await?;
-    Ok(Json(rows.into_iter().map(|v| v.complete(&state)).collect()))
+    Ok(Json(rows.into_iter().filter_map(|v| v.complete(&state).shown(&m)).collect()))
 }
 
 fn check_name(raw: &str) -> Result<String> {
@@ -179,7 +211,8 @@ fn seal_json(state: &AppState, id: Uuid, v: &impl Serialize) -> Vec<u8> {
 
 #[derive(Deserialize)]
 struct New {
-    org_id: Option<Uuid>,
+    /// Everyone when left out.
+    used_by: Option<UsedBy>,
     name: String,
     url: String,
     auth: String,
@@ -195,14 +228,11 @@ struct New {
     code_mode: bool,
 }
 
-async fn create(
-    State(state): State<AppState>,
-    Admin(actor): Admin,
-    Json(req): Json<New>,
-) -> Result<(StatusCode, Json<Value>)> {
+async fn create(State(state): State<AppState>, m: Manager, Json(req): Json<New>) -> Result<(StatusCode, Json<Value>)> {
     let (name, url) = (check_name(&req.name)?, check_url(&req.url)?);
     check_auth(&req.auth)?;
     let forward = check_forwarded(&req.forward_headers, &[], req.acknowledge_sensitive)?;
+    let used_by = m.give(req.used_by.as_ref())?;
     let id = Uuid::now_v7();
     let fixed = (req.auth == "headers").then(|| check_fixed(&req.headers, &BTreeMap::new())).transpose()?;
     let uses_oauth = matches!(req.auth.as_str(), "shared" | "personal");
@@ -211,11 +241,10 @@ async fn create(
         .map(|c| Registration::by_hand(c, typed(req.client_secret.as_ref())));
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "insert into mcp_servers (id, org_id, name, url, auth, headers_enc, header_names, oauth_enc, forward_headers,
-         code_mode) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "insert into mcp_servers (id, name, url, auth, headers_enc, header_names, oauth_enc, forward_headers, code_mode,
+         owner_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
-    .bind(req.org_id)
     .bind(&name)
     .bind(&url)
     .bind(&req.auth)
@@ -224,20 +253,25 @@ async fn create(
     .bind(client.map(|c| seal_json(&state, id, &c)))
     .bind(&forward)
     .bind(req.code_mode)
+    .bind(m.org())
     .execute(&mut *tx)
     .await?;
     sqlx::query("insert into mcp_status (server_id) values ($1)").bind(id).execute(&mut *tx).await?;
-    let details = json!({ "url": url, "auth": req.auth, "forward_headers": forward, "code_mode": req.code_mode });
-    audit(&mut tx, &actor.user, None, "mcp_server.create", &name, details).await?;
+    let used_by = used_by::save(&mut tx, What::Server, id, &used_by).await?;
+    used_by::check_name(&mut tx, What::Server, id).await?;
+    let details = json!({ "url": url, "auth": req.auth, "forward_headers": forward, "code_mode": req.code_mode,
+        "used_by": used_by });
+    audit(&mut tx, &m.0.actor.user, m.org(), "mcp_server.create", &name, details).await?;
     tx.commit().await?;
     saved(&state).await;
     // Saved either way. With OAuth, there is nothing to see until someone has signed in.
     let warning = if uses_oauth { None } else { catalog::sync(&state, id, None).await.err().map(|f| f.message) };
-    Ok((StatusCode::CREATED, Json(json!({ "server": view(&state, id).await?, "warning": warning }))))
+    Ok((StatusCode::CREATED, Json(json!({ "server": shown(&state, &m, id).await?, "warning": warning }))))
 }
 
 #[derive(Deserialize)]
 struct Edit {
+    used_by: Option<UsedBy>,
     name: Option<String>,
     url: Option<String>,
     auth: Option<String>,
@@ -255,11 +289,11 @@ struct Edit {
 
 async fn update(
     State(state): State<AppState>,
-    Admin(actor): Admin,
+    m: Manager,
     Path(id): Path<Uuid>,
     Json(req): Json<Edit>,
 ) -> Result<Json<Value>> {
-    let current = view(&state, id).await?;
+    let current = own(&state, &m, id).await?;
     let name = req.name.as_deref().map(check_name).transpose()?.unwrap_or(current.name.clone());
     let url = req.url.as_deref().map(check_url).transpose()?.unwrap_or(current.url.clone());
     let auth = req.auth.clone().unwrap_or(current.auth.clone());
@@ -347,30 +381,35 @@ async fn update(
         }
         sqlx::query("update mcp_status set error = null where server_id = $1").bind(id).execute(&mut *tx).await?;
     }
-    audit(&mut tx, &actor.user, None, "mcp_server.update", &current.name, details).await?;
+    if let Some(u) = req.used_by.as_ref().filter(|u| **u != current.used_by.0) {
+        details["used_by"] = used_by::save(&mut tx, What::Server, id, &m.give(Some(u))?).await?;
+    }
+    used_by::check_name(&mut tx, What::Server, id).await?;
+    audit(&mut tx, &m.0.actor.user, m.org(), "mcp_server.update", &current.name, details).await?;
     tx.commit().await?;
     saved(&state).await;
     oauth::changed(&state, id).await;
     let look = enabled && (!uses_oauth || !moved && current.connected > 0);
     let warning = if look { catalog::sync(&state, id, None).await.err().map(|f| f.message) } else { None };
-    Ok(Json(json!({ "server": view(&state, id).await?, "warning": warning })))
+    Ok(Json(json!({ "server": shown(&state, &m, id).await?, "warning": warning })))
 }
 
-async fn delete(State(state): State<AppState>, Admin(actor): Admin, Path(id): Path<Uuid>) -> Result<StatusCode> {
+async fn delete(State(state): State<AppState>, m: Manager, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    own(&state, &m, id).await?;
     let mut tx = state.db.begin().await?;
     let name: String =
         sqlx::query_scalar("delete from mcp_servers where id = $1 returning name").bind(id).fetch_one(&mut *tx).await?;
-    audit(&mut tx, &actor.user, None, "mcp_server.delete", &name, json!({})).await?;
+    audit(&mut tx, &m.0.actor.user, m.org(), "mcp_server.delete", &name, json!({})).await?;
     tx.commit().await?;
     saved(&state).await;
     oauth::changed(&state, id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn sync(State(state): State<AppState>, _: Admin, Path(id): Path<Uuid>) -> Result<Json<View>> {
-    view(&state, id).await?;
+async fn sync(State(state): State<AppState>, m: Manager, Path(id): Path<Uuid>) -> Result<Json<View>> {
+    own(&state, &m, id).await?;
     catalog::sync(&state, id, None).await.map_err(|f| ApiError::Invalid(f.message))?;
-    Ok(Json(view(&state, id).await?))
+    Ok(Json(shown(&state, &m, id).await?))
 }
 
 #[derive(Serialize)]
@@ -383,7 +422,8 @@ struct ToolView {
     enabled: bool,
 }
 
-async fn list_tools(State(state): State<AppState>, _: Admin, Path(id): Path<Uuid>) -> Result<Json<Vec<ToolView>>> {
+async fn list_tools(State(state): State<AppState>, m: Manager, Path(id): Path<Uuid>) -> Result<Json<Vec<ToolView>>> {
+    shown(&state, &m, id).await?;
     let disabled: Vec<String> = sqlx::query_scalar("select disabled_tools from mcp_servers where id = $1")
         .bind(id)
         .fetch_one(&state.db)
@@ -411,10 +451,11 @@ struct SetTools {
 
 async fn set_tools(
     State(state): State<AppState>,
-    Admin(actor): Admin,
+    m: Manager,
     Path(id): Path<Uuid>,
     Json(mut req): Json<SetTools>,
 ) -> Result<StatusCode> {
+    own(&state, &m, id).await?;
     req.disabled.sort();
     req.disabled.dedup();
     let mut tx = state.db.begin().await?;
@@ -423,7 +464,7 @@ async fn set_tools(
         .bind(&req.disabled)
         .fetch_one(&mut *tx)
         .await?;
-    audit(&mut tx, &actor.user, None, "mcp_server.tools", &name, json!({ "disabled": req.disabled })).await?;
+    audit(&mut tx, &m.0.actor.user, m.org(), "mcp_server.tools", &name, json!({ "disabled": req.disabled })).await?;
     tx.commit().await?;
     saved(&state).await;
     Ok(StatusCode::NO_CONTENT)
@@ -468,21 +509,20 @@ async fn connections(State(state): State<AppState>, m: Member) -> Result<Json<Ve
                 .collect(),
         }
     };
-    Ok(Json(snap.mcp_for(m.org).map(view).collect()))
+    Ok(Json(snap.mcp_for(&m.who()).map(view).collect()))
 }
 
-/// Finds a server this person may connect: their own account, or everyone's if they administer.
-fn connectable(state: &AppState, m: &Member, id: Uuid) -> Result<Arc<Server>> {
+/// Finds a server this person may connect: their own account, or everyone's if they manage it.
+async fn connectable(state: &AppState, m: &Manager, id: Uuid) -> Result<Arc<Server>> {
+    let v = view(state, id).await?;
+    let (m, manages) = (&m.0, m.0.need(Perm::Services).is_ok() && m.edits(v.owner_id, &v.used_by));
     let snap = state.snapshot.load();
-    let server = if m.actor.user.is_admin {
-        snap.mcp_server(id).cloned()
-    } else {
-        snap.mcp_for(m.org).find(|s| s.id == id).cloned()
-    };
+    let server =
+        if manages { snap.mcp_server(id).cloned() } else { snap.mcp_for(&m.who()).find(|s| s.id == id).cloned() };
     let server = server.ok_or(ApiError::NotFound)?;
     match server.auth {
         Auth::Personal => Ok(server),
-        Auth::Shared if m.actor.user.is_admin => Ok(server),
+        Auth::Shared if manages => Ok(server),
         Auth::Shared => Err(ApiError::Forbidden("Only administrators can do this")),
         _ => Err(ApiError::Invalid("This server does not use accounts".into())),
     }
@@ -495,14 +535,18 @@ async fn connect(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    let server = connectable(&state, &m, id)?;
+    let m = Manager(m);
+    let server = connectable(&state, &m, id).await?;
+    let m = m.0;
     let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()).unwrap_or_default();
     let url = oauth::start(&state, &server, m.actor.user.id, origin).await.map_err(ApiError::Invalid)?;
     Ok(Json(json!({ "url": url })))
 }
 
 async fn disconnect(State(state): State<AppState>, m: Member, Path(id): Path<Uuid>) -> Result<StatusCode> {
-    let server = connectable(&state, &m, id)?;
+    let m = Manager(m);
+    let server = connectable(&state, &m, id).await?;
+    let m = m.0;
     let personal = matches!(server.auth, Auth::Personal);
     let mut tx = state.db.begin().await?;
     sqlx::query("delete from mcp_tokens where server_id = $1 and user_id is not distinct from $2")

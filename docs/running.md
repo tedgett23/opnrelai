@@ -77,4 +77,4 @@ podman compose up -d
 
 With `compose.host.yaml`, give both `-f` files to each compose command, and add `-h 127.0.0.1 -p 5433` to `pg_dump` and `psql`.
 
-To upgrade, back up, then run `podman compose pull` and `podman compose up -d`. To choose the version yourself, change `latest` in `compose.yaml` to one such as `0.1.0`. The database is updated on start. There is no way back to an older version except restoring the backup.
+To upgrade, back up, then run `podman compose pull` and `podman compose up -d`. To choose the version yourself, change `latest` in `compose.yaml` to one such as `0.2.0`. The database is updated on start, except one from 0.1.0: 0.2.0 refuses to start with it and needs an empty one. There is no way back to an older version except restoring the backup.

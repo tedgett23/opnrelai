@@ -786,7 +786,7 @@ impl Guarded {
                     .map(|_| f["code"].clone())
             };
             let Some(owner) = owner else { return bad.into_response() };
-            let (access, refresh) = (format!("a-{}", uuid::Uuid::now_v7()), format!("r-{}", uuid::Uuid::now_v7()));
+            let (access, refresh) = (format!("access-{}", uuid::Uuid::now_v7()), format!("r-{}", uuid::Uuid::now_v7()));
             g.access.lock().unwrap().insert(access.clone(), owner.clone());
             g.refresh.lock().unwrap().insert(refresh.clone(), owner);
             Json(
@@ -934,7 +934,7 @@ async fn people_use_their_own_accounts() {
     assert_eq!(a.login(&guarded, &id, "robot").await, "/mcp-servers?connected=notes");
     until("the other node has it too", async || b.rpc("/mcp/notes", &shared, &[], "tools/call", json!({ "name": "whoami" })).await["result"]["content"][0]["text"] == "robot").await;
     let actions = a.ok("GET", "/audit?q=notes", Value::Null).await.to_string();
-    assert!(actions.contains("mcp.connect") && actions.contains("mcp_server.update") && !actions.contains("a-0"));
+    assert!(actions.contains("mcp.connect") && actions.contains("mcp_server.update") && !actions.contains("access-0"));
     db.drop().await;
 }
 
@@ -1068,5 +1068,49 @@ async fn code_mode_runs_scripts_instead_of_listing_tools() {
     // Switched off, everything is listed again.
     n.ok("PATCH", &format!("/mcp/servers/{id}"), json!({ "code_mode": false })).await;
     assert_eq!(list("/mcp/my-tracker", &key).await, ["ask", "get-issue", "list"]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn servers_are_given_to_teams() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let named = |tool: &'static str| {
+        move |_: &HeaderMap, body: &Value| match body["method"].as_str().unwrap_or_default() {
+            "initialize" => result(body, json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {} } })),
+            "tools/list" => result(body, tools(&[tool])),
+            "server/discover" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            _ => StatusCode::ACCEPTED.into_response(),
+        }
+    };
+    let ((ours, _), (theirs, _)) = tokio::join!(server(named("ours")), server(named("theirs")));
+    let org = n.ok("GET", "/orgs", Value::Null).await[0]["id"].clone();
+    let team = n.ok("POST", "/teams", json!({ "name": "Team" })).await["id"].as_str().unwrap().to_string();
+    let to_team = json!({ "everyone": false, "places": [{ "org_id": org, "team_id": team }] });
+    let id = n.mcp("desk", &ours, json!({ "used_by": to_team })).await["server"]["id"].clone();
+    let (ann, ann_id) = n.person("ann@example.com", "", json!({})).await;
+    let key = ann.ok("POST", "/keys", json!({ "name": "mine", "personal": true })).await["secret"].clone();
+    let list =
+        async || n.rpc("/mcp", key.as_str().unwrap(), &[], "tools/list", json!({})).await["result"]["tools"].clone();
+    let page = async || ann.ok("GET", "/mcp/connections", Value::Null).await;
+
+    assert_eq!((list().await, page().await), (json!([]), json!([])));
+    assert_eq!(ann.ok("GET", "/models", Value::Null).await["tools"], json!([]));
+    assert_eq!(n.ok("GET", "/models", Value::Null).await["tools"], json!(["desk/ours"]), "an admin can allow it");
+    n.ok("PUT", &format!("/teams/{team}/members/{ann_id}"), json!({ "role": "member" })).await;
+    assert_eq!((&list().await[0]["name"], &page().await[0]["id"]), (&json!("desk__ours"), &id));
+
+    // One for everyone may have the same name, and the team keeps its own.
+    n.mcp("desk", &theirs, json!({})).await;
+    assert_eq!(list().await.as_array().unwrap().len(), 1);
+    assert_eq!(list().await[0]["name"], "desk__ours");
+    let path = format!("/mcp/servers/{}", id.as_str().unwrap());
+    let clash = json!({ "used_by": { "everyone": true } });
+    assert_eq!(n.api("PATCH", &path, clash).await.0, 409);
+    n.ok("PATCH", &path, json!({ "used_by": { "everyone": false } })).await;
+    assert_eq!(list().await[0]["name"], "desk__theirs");
+    let log = n.ok("GET", "/audit?q=desk", Value::Null).await.to_string();
+    assert!(log.contains("Default / Team") || log.contains(" / Team"), "{log}");
     db.drop().await;
 }

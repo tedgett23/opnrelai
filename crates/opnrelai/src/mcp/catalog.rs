@@ -158,7 +158,7 @@ async fn look(state: &AppState, server: &Arc<super::Server>, caller: &Caller) ->
     // As if never seen before, in case it was upgraded.
     let fresh = Arc::new(super::Server {
         id: server.id,
-        org_id: server.org_id,
+        used_by: server.used_by.clone(),
         name: server.name.clone(),
         url: server.url.clone(),
         auth: match &server.auth {

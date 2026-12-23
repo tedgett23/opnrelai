@@ -9,7 +9,7 @@ pub mod script;
 pub mod serve;
 pub mod upstream;
 
-use crate::crypto::Vault;
+use crate::{crypto::Vault, used_by::UsedBy};
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderName, HeaderValue};
@@ -78,8 +78,7 @@ pub enum Auth {
 
 pub struct Server {
     pub id: Uuid,
-    /// None when every org may use it.
-    pub org_id: Option<Uuid>,
+    pub used_by: UsedBy,
     pub name: String,
     pub url: String,
     pub auth: Auth,
@@ -97,7 +96,7 @@ pub struct Server {
 #[derive(sqlx::FromRow)]
 pub struct ServerRow {
     pub id: Uuid,
-    pub org_id: Option<Uuid>,
+    pub everyone: bool,
     pub name: String,
     pub url: String,
     pub auth: String,
@@ -117,7 +116,7 @@ pub struct ToolRow {
 }
 
 impl Server {
-    pub fn from_row(row: ServerRow, tools: Vec<ToolRow>, vault: &Vault) -> Result<Self> {
+    pub fn from_row(row: ServerRow, used_by: UsedBy, tools: Vec<ToolRow>, vault: &Vault) -> Result<Self> {
         let auth = match row.auth.as_str() {
             "headers" => {
                 let sealed = row.headers_enc.context("its headers are missing")?;
@@ -141,7 +140,7 @@ impl Server {
             .collect();
         Ok(Self {
             id: row.id,
-            org_id: row.org_id,
+            used_by,
             name: row.name,
             url: row.url,
             auth,
