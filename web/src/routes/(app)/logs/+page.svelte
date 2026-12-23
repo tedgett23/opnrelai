@@ -8,12 +8,13 @@
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
 
-	// Pages loaded after the first. They reset whenever the filters change or the list refreshes.
-	let extra = $derived.by(() => {
-		let pages = $state({ from: data.page, logs: [] as Log[], more: data.page.more });
-		return pages;
+	type Batch = { logs: Log[]; more: boolean };
+	// Grows with older pages and live updates. Starts over whenever the filters change or the list refreshes.
+	const list = $derived.by(() => {
+		let rows = $state<Batch>({ ...data.page });
+		return rows;
 	});
-	const logs = $derived([...data.page.logs, ...extra.logs]);
+	const logs = $derived(list.logs);
 	const previews = $derived(logs.some((l) => l.preview));
 	let busy = $state(false), error = $state('');
 
@@ -64,23 +65,82 @@
 	async function more() {
 		busy = true;
 		error = '';
-		const into = extra;
+		const into = list, last = logs[logs.length - 1].id;
 		try {
 			const next = new URLSearchParams(params.toString());
-			next.set('before', logs[logs.length - 1].id);
-			const res = await api<{ logs: Log[]; more: boolean }>(`/logs?${next}`);
-			into.logs = [...into.logs, ...res.logs];
-			into.more = res.more;
+			next.set('before', last);
+			const res = await api<Batch>(`/logs?${next}`);
+			// A live update may have replaced the list meanwhile.
+			if (into.logs.at(-1)?.id === last) {
+				into.logs = [...into.logs, ...res.logs];
+				into.more = res.more;
+			}
 		} catch (e) {
 			error = message(e);
 		}
 		busy = false;
 	}
+
+	const EVERY = 2000, KEEP = 1000;
+	let live = $state(localStorage.getItem('live-logs') === 'on'), lost = $state(false);
+	function toggle() {
+		live = !live;
+		lost = false;
+		if (live) localStorage.setItem('live-logs', 'on');
+		else localStorage.removeItem('live-logs');
+	}
+	/** Adds what the newest page has that the list does not. */
+	function merge(into: Batch, fresh: Batch) {
+		const known = new Set(into.logs.map((l) => l.id));
+		const added = fresh.logs.filter((l) => !known.has(l.id));
+		if (!added.length) return;
+		// A full page of unknown requests means some in between were missed, so start over from it.
+		if (added.length === fresh.logs.length && fresh.more) return void Object.assign(into, fresh);
+		// Sorted, because a slow request finishes after ones that started later. Ids start with the time.
+		const all = [...added, ...into.logs].sort((a, b) => (a.id < b.id ? 1 : -1));
+		into.logs = all.slice(0, KEEP);
+		into.more ||= all.length > KEEP;
+	}
+	$effect(() => {
+		if (!live) return;
+		const into = list, query = params.toString();
+		let timer: ReturnType<typeof setTimeout>, stopped = false, asking = false;
+		async function poll() {
+			// Hidden tabs wait, and catch up when they are shown again.
+			if (stopped || asking || document.hidden) return;
+			clearTimeout(timer);
+			asking = true;
+			try {
+				const fresh = await api<Batch>(`/logs?${query}`);
+				if (stopped) return;
+				merge(into, fresh);
+				lost = false;
+			} catch {
+				if (!stopped) lost = true;
+			} finally {
+				asking = false;
+				if (!stopped) timer = setTimeout(poll, EVERY);
+			}
+		}
+		timer = setTimeout(poll, EVERY);
+		document.addEventListener('visibilitychange', poll);
+		return () => {
+			stopped = true;
+			clearTimeout(timer);
+			document.removeEventListener('visibilitychange', poll);
+		};
+	});
 </script>
 
 <header class="mb-6 flex items-center justify-between gap-4">
 	<h1>Logs</h1>
-	<button class="btn" onclick={() => invalidateAll()}><RefreshCw size={14} />Refresh</button>
+	<div class="flex items-center gap-2">
+		<span class="text-sm text-danger" role="status">{live && lost ? 'Updates stopped. Trying again.' : ''}</span>
+		<button class={['btn', live && 'border-accent text-accent']} aria-pressed={live} title={live ? 'Stop adding new requests' : 'Add new requests as they finish'} onclick={toggle}>
+			<span class={['size-2 rounded-full', !live ? 'bg-muted' : lost ? 'bg-danger' : 'bg-accent motion-safe:animate-pulse']}></span>Live
+		</button>
+		<button class="btn" onclick={() => invalidateAll()}><RefreshCw size={14} />Refresh</button>
+	</div>
 </header>
 
 <div class="mb-4 flex flex-wrap gap-2">
@@ -137,7 +197,7 @@
 		</table>
 	</div>
 	{#if error}<p class="mt-4 text-danger" role="alert">{error}</p>{/if}
-	{#if extra.more}<div class="mt-4 text-center"><button class="btn" disabled={busy} onclick={more}>Load more</button></div>{/if}
+	{#if list.more}<div class="mt-4 text-center"><button class="btn" disabled={busy} onclick={more}>Load more</button></div>{/if}
 {:else}
 	<div class="panel p-10 text-center">
 		<p class="font-medium">{filtered ? 'No requests match these filters' : 'No requests in this period'}</p>
