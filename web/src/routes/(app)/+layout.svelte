@@ -6,11 +6,26 @@
 	import * as theme from '#lib/theme.svelte.ts';
 	import Select from '#lib/components/Select.svelte';
 	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogIn, LogOut, MessageCircle, Monitor, Moon, Plug, ScrollText, Settings, ShieldCheck, Server, Split, Sun, UsersRound, Wrench } from '@lucide/svelte';
+	import { tick } from 'svelte';
 	import type { LayoutProps } from './$types';
 	let { children, data }: LayoutProps = $props();
 
+	/** On a phone, the menu slides over the page. */
 	let open = $state(false);
+	let opener: HTMLButtonElement, closer: HTMLButtonElement;
 	afterNavigate(() => (open = false));
+	$effect(() => {
+		if (!open) return;
+		closer.focus();
+		// Otherwise the page behind it scrolls along.
+		document.documentElement.style.overflow = 'hidden';
+		return () => (document.documentElement.style.overflow = '');
+	});
+	function close() {
+		open = false;
+		// Not before the page can be used again.
+		tick().then(() => opener.focus());
+	}
 	const ThemeIcon = $derived({ system: Monitor, light: Sun, dark: Moon }[theme.current()]);
 
 	const groups = $derived([
@@ -54,16 +69,25 @@
 	}
 </script>
 
+<svelte:window
+	onkeydown={(e) => { if (open && e.key === 'Escape' && !e.defaultPrevented) close(); }}
+	onresize={() => { if (innerWidth >= 768) open = false; }}
+/>
+
 <!-- The chat fills the window and scrolls by itself. -->
 <div class={['bg-panel md:grid md:grid-cols-[15.5rem_minmax(0,1fr)]', chat ? 'flex h-dvh flex-col' : 'min-h-dvh']}>
-	<aside class="flex flex-col border-b border-line bg-page p-3 md:overflow-y-auto md:p-4 md:sticky md:top-0 md:h-dvh md:border-r md:border-b-0">
+	<header class="sticky top-0 z-30 flex items-center gap-1.5 border-b border-line bg-page px-2 py-2 md:hidden" inert={open}>
+		<button bind:this={opener} class="icon-btn p-2.5" aria-label="Open menu" aria-expanded={open} aria-controls="menu" onclick={() => (open = true)}><Menu size={20} /></button>
+		<a href="/" class="flex items-center gap-2 font-semibold tracking-tight"><img src={favicon} alt="" class="size-7" />OpnRelAI</a>
+	</header>
+	<button class={['fixed inset-0 z-40 touch-none bg-black/50 transition-[opacity,visibility] duration-200 motion-reduce:transition-none md:hidden', !open && 'invisible opacity-0']} tabindex="-1" aria-label="Close menu" onclick={close}></button>
+	<!-- Opening does not animate the visibility, as nothing hidden can get the focus. -->
+	<aside id="menu" class={['flex flex-col overflow-y-auto overscroll-contain border-r border-line bg-page p-4 max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-50 max-md:w-72 max-md:max-w-[85vw] max-md:shadow-xl max-md:duration-200 max-md:motion-reduce:transition-none md:sticky md:top-0 md:h-dvh', open ? 'max-md:transition-[translate]' : 'max-md:invisible max-md:-translate-x-full max-md:transition-[translate,visibility]']}>
 		<div class="flex items-center gap-2.5 px-2 py-2 text-lg font-semibold tracking-tight">
 			<img src={favicon} alt="" class="size-8" />OpnRelAI
-			<button class="icon-btn ml-auto md:hidden" aria-label="Toggle navigation" aria-expanded={open} onclick={() => (open = !open)}>
-				{#if open}<X size={20} />{:else}<Menu size={20} />{/if}
-			</button>
+			<button bind:this={closer} class="icon-btn ml-auto md:hidden" aria-label="Close menu" onclick={close}><X size={20} /></button>
 		</div>
-		<div class={['flex-1 flex-col md:flex', open ? 'flex' : 'hidden']}>
+		<div class="flex flex-1 flex-col">
 			{#if orgs.length > 1}
 				<Select class="mt-2" small label="Organization" options={orgs.map((o) => [o.id, o.name] as const)} value={data.me.org?.id ?? ''} onchange={change} />
 			{/if}
@@ -73,13 +97,14 @@
 					{#each g.links.filter((l) => l.show) as { href, label, icon: Icon } (href)}
 						<a
 							{href}
+							onclick={() => (open = false)}
 							aria-current={current(href) ? 'page' : undefined}
 							class={['flex items-center gap-3 rounded-lg px-3 py-2 whitespace-nowrap', current(href) ? 'bg-tint font-semibold text-accent' : 'text-muted hover:bg-panel hover:text-ink']}
 						><Icon size={17} />{label}</a>
 					{/each}
 				{/each}
 			</nav>
-			<div class="mt-2 flex items-center justify-between gap-2 border-t border-line px-1 pt-4 md:mt-auto">
+			<div class="mt-auto flex items-center justify-between gap-2 border-t border-line px-1 pt-4">
 				<span class="grid size-8 shrink-0 place-items-center rounded-full bg-tint font-semibold text-accent uppercase" aria-hidden="true">{(data.status.user?.name || data.status.user?.email)?.[0]}</span>
 				<div class="min-w-0 flex-1">
 					<a href="/account" class="block truncate text-xs font-medium hover:text-accent" title="Your account">{data.status.user?.email}</a>
@@ -90,7 +115,7 @@
 			</div>
 		</div>
 	</aside>
-	<main class={['min-w-0', chat && 'min-h-0 flex-1']}>
+	<main class={['min-w-0', chat && 'min-h-0 flex-1']} inert={open}>
 		<div class={[chat && data.me.org ? 'h-full' : 'mx-auto px-4 py-7 md:p-8 xl:p-12', chat ? '' : page.url.pathname === '/logs' ? 'max-w-[100rem]' : 'max-w-6xl']}>
 			{#if data.me.org || page.url.pathname === '/account'}
 				{@render children()}
