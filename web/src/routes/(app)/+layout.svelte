@@ -4,7 +4,7 @@
 	import favicon from '#lib/assets/favicon.svg';
 	import { api, chooseOrg } from '#lib/api.ts';
 	import * as theme from '#lib/theme.svelte.ts';
-	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogIn, LogOut, Monitor, Moon, Plug, ScrollText, Settings, ShieldCheck, Server, Split, Sun, UsersRound, Wrench } from '@lucide/svelte';
+	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogIn, LogOut, MessageCircle, Monitor, Moon, Plug, ScrollText, Settings, ShieldCheck, Server, Split, Sun, UsersRound, Wrench } from '@lucide/svelte';
 	import type { LayoutProps } from './$types';
 	let { children, data }: LayoutProps = $props();
 
@@ -17,6 +17,7 @@
 			title: 'Workspace',
 			links: [
 				{ href: '/', label: 'Overview', icon: LayoutDashboard, show: true },
+				{ href: '/chat', label: 'Chat', icon: MessageCircle, show: true },
 				{ href: '/logs', label: 'Logs', icon: ScrollText, show: true },
 				{ href: '/keys', label: 'Virtual keys', icon: KeyRound, show: true },
 				{ href: '/connections', label: 'MCP tools', icon: Wrench, show: true },
@@ -45,13 +46,15 @@
 		await goto('/', { refreshAll: true });
 	}
 	const current = (href: string) => page.url.pathname === href || (href !== '/' && page.url.pathname.startsWith(`${href}/`));
+	const chat = $derived(current('/chat'));
 	async function logout() {
 		await api('/logout', 'POST');
 		await invalidateAll();
 	}
 </script>
 
-<div class="min-h-dvh bg-panel md:grid md:grid-cols-[15.5rem_minmax(0,1fr)]">
+<!-- The chat fills the window and scrolls by itself. -->
+<div class={['bg-panel md:grid md:grid-cols-[15.5rem_minmax(0,1fr)]', chat ? 'flex h-dvh flex-col' : 'min-h-dvh']}>
 	<aside class="flex flex-col border-b border-line bg-page p-3 md:overflow-y-auto md:p-4 md:sticky md:top-0 md:h-dvh md:border-r md:border-b-0">
 		<div class="flex items-center gap-2.5 px-2 py-2 text-lg font-semibold tracking-tight">
 			<img src={favicon} alt="" class="size-8" />OpnRelAI
@@ -88,8 +91,8 @@
 			</div>
 		</div>
 	</aside>
-	<main class="min-w-0">
-		<div class={['mx-auto px-4 py-7 md:p-8 xl:p-12', page.url.pathname === '/logs' ? 'max-w-[100rem]' : 'max-w-6xl']}>
+	<main class={['min-w-0', chat && 'min-h-0 flex-1']}>
+		<div class={[chat && data.me.org ? 'h-full' : 'mx-auto px-4 py-7 md:p-8 xl:p-12', chat ? '' : page.url.pathname === '/logs' ? 'max-w-[100rem]' : 'max-w-6xl']}>
 			{#if data.me.org || page.url.pathname === '/account'}
 				{@render children()}
 			{:else}

@@ -58,7 +58,7 @@ pub fn router() -> Router<AppState> {
 
 /// A client's request that got as far as having a valid key.
 #[derive(Clone)]
-pub(super) struct Visit {
+pub(crate) struct Visit {
     pub(super) state: AppState,
     pub(super) snap: Arc<Snapshot>,
     pub(super) key: Arc<VirtualKey>,
@@ -66,6 +66,8 @@ pub(super) struct Visit {
     token: String,
     /// The server in the address, if there is one.
     one: Option<String>,
+    /// The servers to leave it at, on the chat page.
+    only: Option<Vec<String>>,
     pub(super) headers: Arc<HeaderMap>,
     client: Client,
     /// Which sessions with servers are this client's.
@@ -104,7 +106,8 @@ async fn handle(state: AppState, one: Option<String>, req: Request) -> Response 
     let version = headers.get(VERSION_HEADER).and_then(|v| v.to_str().ok()).unwrap_or(LEGACY[2]).to_owned();
     let scope = format!("k:{}", key.id.simple());
     let client = Client { version, info: None, capabilities: Object::new() };
-    let mut visit = Visit { state, snap, key, token, one, headers: headers.into(), client, scope, script: None };
+    let mut visit =
+        Visit { state, snap, key, token, one, only: None, headers: headers.into(), client, scope, script: None };
     if let Some(name) = &visit.one
         && visit.servers().is_empty()
     {
@@ -166,6 +169,28 @@ type Answer = (StatusCode, Value);
 type Work = Pin<Box<dyn Future<Output = Answer> + Send>>;
 
 impl Visit {
+    /// Someone on the chat page, who has no MCP client. `only` names the servers to use.
+    pub(crate) fn on_chat(
+        state: AppState,
+        snap: Arc<Snapshot>,
+        key: Arc<VirtualKey>,
+        only: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            state,
+            snap,
+            token: String::new(),
+            one: None,
+            only,
+            headers: Arc::default(),
+            // An older version, as those servers' retries are then handled here.
+            client: Client { version: LEGACY[0].into(), info: None, capabilities: Object::new() },
+            scope: format!("c:{}:{}", key.org_id.simple(), key.id.simple()),
+            key,
+            script: None,
+        }
+    }
+
     fn caller(&self) -> Caller {
         Caller {
             scope: self.scope.clone(),
@@ -177,9 +202,10 @@ impl Visit {
     }
 
     /// The servers at this address that the key may use at least part of.
-    pub(super) fn servers(&self) -> Vec<Arc<Server>> {
+    pub(crate) fn servers(&self) -> Vec<Arc<Server>> {
         let usable = |s: &Arc<Server>| {
-            let named = self.one.as_ref().is_none_or(|n| *n == s.name);
+            let named = self.one.as_ref().is_none_or(|n| *n == s.name)
+                && self.only.as_ref().is_none_or(|all| all.contains(&s.name));
             let has_account = !matches!(s.auth, Auth::Personal) || self.key.user_id.is_some();
             named && has_account && (self.whole(s) || self.tools(s).next().is_some())
         };
@@ -195,7 +221,7 @@ impl Visit {
         self.key.tools.permits(&format!("{}/{}", server.name, tool.name))
     }
 
-    fn tools<'a>(&'a self, server: &'a Server) -> impl Iterator<Item = &'a Tool> {
+    pub(crate) fn tools<'a>(&'a self, server: &'a Server) -> impl Iterator<Item = &'a Tool> {
         server.tools.iter().filter(|t| self.may_use(server, t))
     }
 
@@ -209,7 +235,7 @@ impl Visit {
         visit
     }
 
-    fn tool_list(&self) -> Vec<Value> {
+    pub(crate) fn tool_list(&self) -> Vec<Value> {
         let mut out = if self.has_code_mode() { self.code_tools() } else { vec![] };
         for s in self.servers().into_iter().filter(|s| !s.code_mode) {
             for t in self.tools(&s) {
@@ -386,7 +412,7 @@ impl Visit {
         out
     }
 
-    fn instructions(&self) -> Option<String> {
+    pub(crate) fn instructions(&self) -> Option<String> {
         let servers = self.servers();
         let mut said = servers.iter().filter_map(|s| Some((s, s.instructions.as_ref()?)));
         if self.one.is_some() {
@@ -446,11 +472,8 @@ impl Visit {
     async fn answer(self, method: String, id: Value, params: Object, out: Option<Sender<Value>>) -> Answer {
         let version = self.client.version.clone();
         let stop = CancellationToken::new();
-        let _running = (!self.client.is_modern()).then(|| {
-            let place = (self.scope.clone(), id.to_string());
-            self.state.mcp.running.lock().unwrap().insert(place.clone(), stop.clone());
-            Running { state: self.state.clone(), place }
-        });
+        let _running = (!self.client.is_modern())
+            .then(|| Running::new(self.state.clone(), (self.scope.clone(), id.to_string()), stop.clone()));
         let reply = tokio::select! {
             r = self.run(&method, params, out) => r,
             () = stop.cancelled() => return (StatusCode::ACCEPTED, Value::Null),
@@ -557,7 +580,7 @@ impl Visit {
         Err(Fail::new(StatusCode::BAD_GATEWAY, format!("{} {why}", server.name)))
     }
 
-    async fn call_tool(self, params: Object, out: Option<Sender<Value>>) -> Reply {
+    pub(crate) async fn call_tool(self, params: Object, out: Option<Sender<Value>>) -> Reply {
         let asked = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
         if let Some(answer) = self.call_code_tool(&asked, &params).await {
             return Ok(answer);
@@ -618,6 +641,7 @@ impl Visit {
             request: settings.log_content.then(|| arguments.into()),
             headers: settings.log_headers.then(|| describe_headers(&self.headers)),
             limits: key.tool_limits.clone(),
+            receipt: None,
         };
         let mut log = Log::new(self.state.clone(), started, entry);
         // Problems are told to the model as the tool's result. It can then explain them or try
@@ -693,9 +717,17 @@ fn unsupported(id: &Value, version: &str) -> Response {
 }
 
 /// Forgets how to cancel a request once it is over.
-struct Running {
+pub(crate) struct Running {
     state: AppState,
     place: (String, String),
+}
+
+impl Running {
+    /// From now on, `Mcp::hear` can cancel `stop` when it is told of this place.
+    pub(crate) fn new(state: AppState, place: (String, String), stop: CancellationToken) -> Self {
+        state.mcp.running.lock().unwrap().insert(place.clone(), stop);
+        Self { state, place }
+    }
 }
 
 impl Drop for Running {

@@ -1,0 +1,22 @@
+<script lang="ts">
+	// A button with a panel that closes on a click elsewhere or Escape.
+	import type { Snippet } from 'svelte';
+	let { label, up = false, open = $bindable(false), button, children }: { label: string; up?: boolean; open?: boolean; button: Snippet; children: Snippet } = $props();
+	let root: HTMLElement;
+</script>
+
+<svelte:window
+	onpointerdown={(e) => {
+		if (open && !root.contains(e.target as Node)) open = false;
+	}}
+	onkeydown={(e) => {
+		if (e.key !== 'Escape' || !open) return;
+		open = false;
+		root.querySelector('button')?.focus();
+	}}
+/>
+
+<div bind:this={root} class="relative min-w-0">
+	<button type="button" class="flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium hover:bg-page" aria-expanded={open} aria-label={label} title={label} onclick={() => (open = !open)}>{@render button()}</button>
+	{#if open}<div class={['panel absolute left-0 z-20 w-80 max-w-[calc(100vw-2rem)] overflow-hidden shadow-xl', up ? 'bottom-full mb-2' : 'top-full mt-1']}>{@render children()}</div>{/if}
+</div>

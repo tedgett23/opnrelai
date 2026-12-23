@@ -1,7 +1,7 @@
 //! JSON API behind the web UI.
 use crate::{
     access::{Admin, Member, Perm, audit},
-    auth,
+    auth, chat,
     error::ApiError,
     keys, mcp, models, people,
     pricing::{self, Price},
@@ -70,6 +70,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/roles", get(people::list_roles).post(people::create_role))
         .route("/roles/{id}", put(people::update_role).delete(people::delete_role))
         .route("/audit", get(people::list_audit))
+        .nest("/chats", chat::router(state.config.max_body_bytes))
         .nest("/mcp", mcp::admin::router())
         .fallback(|| async { ApiError::NotFound })
         .layer(middleware::from_fn(auth::same_origin))

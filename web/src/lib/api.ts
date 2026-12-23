@@ -171,6 +171,39 @@ export type Connection = {
 	code_mode: boolean;
 	tools: { name: string; title: string | null; description: string }[];
 };
+export type ChatModel = { id: string; name: string; /** Null for a route. */ provider: string | null; /** Tokens it can read, if known. */ context: number | null };
+export type ChatServer = { name: string; tools: number; personal: boolean; connected: boolean };
+/** `logged` is whether the org keeps prompts and responses in its logs. */
+export type ChatOptions = { models: ChatModel[]; servers: ChatServer[]; logged: boolean };
+export type ChatRef = { id: string; title: string; model: string; servers: string[]; allowed: string[]; cost_nanos: number | null; busy: boolean; updated_at: string };
+export type ToolCall = { id: string; name: string; arguments: string; title?: string; server?: string | null };
+export type ChatMessage = {
+	role: 'user' | 'assistant' | 'tool';
+	content: string;
+	/** Of a tool's result: the call it belongs to. */
+	id?: string;
+	failed?: boolean;
+	model?: string;
+	thinking?: string;
+	tool_calls?: ToolCall[];
+	cost_nanos?: number | null;
+	input_tokens?: number;
+	output_tokens?: number;
+	ms?: number;
+	error?: string;
+	/** Stopped by the person. */
+	stopped?: boolean;
+	/** The model ran out of room. */
+	cut?: boolean;
+};
+export type Chat = ChatRef & { messages: ChatMessage[] };
+export type ChatEvent =
+	| { type: 'chat'; id: string; title: string }
+	| { type: 'message'; message: ChatMessage }
+	| { type: 'text' | 'thinking'; text: string }
+	| { type: 'calling' }
+	| { type: 'error'; message: string }
+	| { type: 'done' };
 export type Top = { name: string; requests: number; tokens: number; cost_nanos: number };
 export type TopKey = Top & { id: string; key_hint: string | null };
 export type Stats = {
@@ -222,33 +255,46 @@ export function chooseOrg(id: string | null) {
 	else localStorage.removeItem(ORG);
 }
 
-export async function api<T>(
-	path: string,
-	method = 'GET',
-	body?: unknown,
-	fetcher: Fetch = fetch
-): Promise<T> {
-	let res: Response;
+async function send(path: string, method: string, body: unknown, fetcher: Fetch, signal?: AbortSignal): Promise<Response> {
 	const org = chosenOrg();
 	if (org) path += `${path.includes('?') ? '&' : '?'}org=${org}`;
+	let res: Response;
 	try {
 		res = await fetcher(`/api${path}`, {
 			method,
+			signal,
 			headers: body === undefined ? {} : { 'content-type': 'application/json' },
 			body: body === undefined ? undefined : JSON.stringify(body)
 		});
 	} catch {
 		throw new Error('Could not reach the server. Check that it is running.');
 	}
-	if (res.status === 204) return undefined as T;
-	const data = await res.json().catch(() => null);
-	if (!res.ok) {
-		const text: string = data?.error ?? `The server returned an error (${res.status}).`;
-		// While a page loads, SvelteKit shows this kind on the error page.
-		if (fetcher !== fetch) error(res.status, text);
-		throw new Error(text);
-	}
-	return data as T;
+	if (res.ok) return res;
+	const text: string = (await res.json().catch(() => null))?.error ?? `The server returned an error (${res.status}).`;
+	// While a page loads, SvelteKit shows this kind on the error page.
+	if (fetcher !== fetch) error(res.status, text);
+	throw new Error(text);
+}
+
+export async function api<T>(path: string, method = 'GET', body?: unknown, fetcher: Fetch = fetch): Promise<T> {
+	const res = await send(path, method, body, fetcher);
+	return res.status === 204 ? (undefined as T) : res.json().catch(() => null);
+}
+
+/** Asks for a reply in a chat, and returns what it says as it comes in. */
+export async function chatReply(body: unknown, signal: AbortSignal): Promise<AsyncGenerator<ChatEvent>> {
+	const res = await send('/chats/reply', 'POST', body, fetch, signal);
+	return (async function* () {
+		const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+		let rest = '';
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) return;
+			const lines = (rest + value).split('\n');
+			rest = lines.pop()!;
+			for (const l of lines) if (l.startsWith('data: ')) yield JSON.parse(l.slice(6));
+		}
+	})();
 }
 
 /** Leaves for the provider, which sends the browser back when done. */

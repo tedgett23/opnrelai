@@ -2,6 +2,7 @@ pub mod access;
 pub mod admin;
 pub mod auth;
 pub mod balance;
+pub mod chat;
 pub mod config;
 pub mod crypto;
 pub mod error;

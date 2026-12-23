@@ -128,6 +128,8 @@ pub struct Provider {
     pub prices: HashMap<String, Arc<Price>>,
     /// Models whose price beats the cost the provider reports.
     pub price_first: HashSet<String>,
+    /// How many tokens models can read, where that is known.
+    pub contexts: HashMap<String, i64>,
 }
 
 impl Provider {
@@ -151,6 +153,7 @@ impl Provider {
             models: vec![],
             prices: HashMap::new(),
             price_first: HashSet::new(),
+            contexts: HashMap::new(),
         }
     }
 }
@@ -246,6 +249,51 @@ pub struct OrgSettings {
     pub log_headers: bool,
 }
 
+/// What was set above keys, by org, team or person in an org.
+#[derive(Default)]
+struct Rules {
+    models: HashMap<Level, Arc<Vec<String>>>,
+    tools: HashMap<Level, Arc<Vec<String>>>,
+    limits: HashMap<Level, Vec<Arc<Limit>>>,
+}
+
+/// An org, team or key, or an org and a person in it.
+type Level = (Uuid, Option<Uuid>);
+
+impl Rules {
+    fn apply(&self, k: KeyRow) -> VirtualKey {
+        let levels = [
+            Some((k.org_id, None)),
+            k.team_id.map(|t| (t, None)),
+            k.user_id.map(|u| (k.org_id, Some(u))),
+            Some((k.id, None)),
+        ];
+        let access = |lists: &HashMap<Level, Arc<Vec<String>>>, own: Option<Vec<String>>| {
+            let above = levels.iter().flatten().filter_map(|l| lists.get(l).cloned());
+            Access(above.chain(own.map(Arc::new)).collect())
+        };
+        let (tool_limits, limits): (Vec<_>, Vec<_>) = levels
+            .iter()
+            .flatten()
+            .filter_map(|l| self.limits.get(l))
+            .flatten()
+            .cloned()
+            .partition(|l| l.metric == Metric::ToolCalls);
+        VirtualKey {
+            id: k.id,
+            org_id: k.org_id,
+            team_id: k.team_id,
+            user_id: k.user_id,
+            name: k.name.into(),
+            access: access(&self.models, k.models),
+            tools: access(&self.tools, k.tools),
+            limits: limits.into(),
+            tool_limits: tool_limits.into(),
+            expires_at: k.expires_at,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Snapshot {
     pub version: i64,
@@ -258,6 +306,7 @@ pub struct Snapshot {
     /// By name.
     mcp: Vec<Arc<Server>>,
     orgs: HashMap<Uuid, OrgSettings>,
+    rules: Rules,
     pub has_limits: bool,
 }
 
@@ -286,6 +335,7 @@ struct ModelRow {
     listed: bool,
     price: Option<Json<Price>>,
     custom_first: bool,
+    context: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -340,7 +390,8 @@ impl Snapshot {
                 .fetch_all(&mut *tx)
                 .await?;
         let models: Vec<ModelRow> = sqlx::query_as(
-            "select provider_id, model, listed, custom_first, coalesce(custom_price, list_price, catalog_price) as price
+            "select provider_id, model, listed, custom_first, coalesce(custom_price, list_price, catalog_price) as price,
+                coalesce(context, catalog_context) as context
              from provider_models order by model",
         )
         .fetch_all(&mut *tx)
@@ -402,7 +453,8 @@ impl Snapshot {
                     Err(e) => tracing::error!("skipping a key of provider {}: {e:#}", row.name),
                 }
             }
-            let (mut names, mut prices, mut price_first) = (Vec::new(), HashMap::new(), HashSet::new());
+            let (mut names, mut prices) = (Vec::new(), HashMap::new());
+            let (mut price_first, mut contexts) = (HashSet::new(), HashMap::new());
             for m in models.remove(&row.id).unwrap_or_default() {
                 if let Some(Json(p)) = m.price {
                     prices.insert(m.model.clone(), Arc::new(p));
@@ -410,6 +462,7 @@ impl Snapshot {
                 if m.custom_first {
                     price_first.insert(m.model.clone());
                 }
+                contexts.extend(m.context.map(|c| (m.model.clone(), c)));
                 if m.listed {
                     names.push(m.model);
                 }
@@ -425,6 +478,7 @@ impl Snapshot {
                 models: names,
                 prices,
                 price_first,
+                contexts,
             });
             by_id.insert(p.id, p.clone());
             snap.by_name.entry(p.name.clone()).or_default().push(p.clone());
@@ -459,56 +513,27 @@ impl Snapshot {
                 Err(e) => tracing::error!("skipping the MCP server {name}: {e:#}"),
             }
         }
-        let (mut model_lists, mut tool_lists) = (HashMap::new(), HashMap::new());
+        let mut rules = Rules::default();
         for (id, user, models, tools) in lists {
-            model_lists.extend(models.map(|m| ((id, user), Arc::new(m))));
-            tool_lists.extend(tools.map(|t| ((id, user), Arc::new(t))));
+            rules.models.extend(models.map(|m| ((id, user), Arc::new(m))));
+            rules.tools.extend(tools.map(|t| ((id, user), Arc::new(t))));
         }
         snap.has_limits = !limits.is_empty();
-        let mut limits_of: HashMap<(Uuid, Option<Uuid>), Vec<Arc<Limit>>> = HashMap::new();
         for row in limits {
             let owner = match row.user_id {
                 Some(user) => (row.org_id, Some(user)),
                 None => (row.key_id.or(row.team_id).unwrap_or(row.org_id), None),
             };
             if let Some(limit) = Limit::from_row(row) {
-                limits_of.entry(owner).or_default().push(Arc::new(limit));
+                rules.limits.entry(owner).or_default().push(Arc::new(limit));
             }
         }
-        for k in keys {
-            let levels = [
-                Some((k.org_id, None)),
-                k.team_id.map(|t| (t, None)),
-                k.user_id.map(|u| (k.org_id, Some(u))),
-                Some((k.id, None)),
-            ];
-            let access = |lists: &HashMap<_, Arc<Vec<String>>>, own: Option<Vec<String>>| {
-                let above = levels.iter().flatten().filter_map(|l| lists.get(l).cloned());
-                Access(above.chain(own.map(Arc::new)).collect())
-            };
-            let (tool_limits, limits): (Vec<_>, Vec<_>) = levels
-                .iter()
-                .flatten()
-                .filter_map(|l| limits_of.get(l))
-                .flatten()
-                .cloned()
-                .partition(|l| l.metric == Metric::ToolCalls);
-            if let Ok(hash) = k.key_hash.try_into() {
-                let key = VirtualKey {
-                    id: k.id,
-                    org_id: k.org_id,
-                    team_id: k.team_id,
-                    user_id: k.user_id,
-                    name: k.name.into(),
-                    access: access(&model_lists, k.models),
-                    tools: access(&tool_lists, k.tools),
-                    limits: limits.into(),
-                    tool_limits: tool_limits.into(),
-                    expires_at: k.expires_at,
-                };
-                snap.keys.insert(hash, Arc::new(key));
+        for mut k in keys {
+            if let Ok(hash) = std::mem::take(&mut k.key_hash).try_into() {
+                snap.keys.insert(hash, Arc::new(rules.apply(k)));
             }
         }
+        snap.rules = rules;
         snap.orgs = orgs
             .into_iter()
             .map(|(id, log_content, log_headers)| (id, OrgSettings { log_content, log_headers }))
@@ -518,6 +543,22 @@ impl Snapshot {
 
     pub fn key(&self, token: &str) -> Option<&Arc<VirtualKey>> {
         self.keys.get(&crate::crypto::token_hash(token)).filter(|k| k.expires_at.is_none_or(|t| t > Utc::now()))
+    }
+
+    /// A person without a key, on the chat page. It is as if they had a personal key with no
+    /// restrictions of its own. Their id stands in for the key's.
+    pub fn person(&self, org_id: Uuid, user: Uuid, name: String) -> VirtualKey {
+        self.rules.apply(KeyRow {
+            id: user,
+            org_id,
+            team_id: None,
+            user_id: Some(user),
+            name,
+            models: None,
+            tools: None,
+            key_hash: vec![],
+            expires_at: None,
+        })
     }
 
     pub fn org(&self, id: Uuid) -> OrgSettings {

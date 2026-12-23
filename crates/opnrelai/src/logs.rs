@@ -17,7 +17,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle, time::sleep};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::sleep,
+};
 use uuid::Uuid;
 
 /// Limits on what may wait while Postgres is slow or away. Past them, new logs are dropped.
@@ -65,6 +69,15 @@ pub struct Entry {
     pub request_bytes: usize,
     /// What the request counts towards once it is over.
     pub limits: Arc<[Arc<Limit>]>,
+    /// Who else wants to know how it went.
+    pub receipt: Option<oneshot::Sender<Receipt>>,
+}
+
+/// What a request came to, exactly as it is logged.
+pub struct Receipt {
+    pub cost_nanos: Option<i64>,
+    pub usage: Option<Usage>,
+    pub error: Option<String>,
 }
 
 impl Entry {
@@ -110,12 +123,15 @@ impl Logs {
 
     pub fn push(&self, entry: Entry, limits: &Limits) {
         let size = entry.size();
-        // Reading the reply is left to the writer, except where limits need the numbers now.
-        let item = if entry.limits.is_empty() {
+        // Reading the reply is left to the writer, except where the numbers are needed now.
+        let item = if entry.limits.is_empty() && entry.receipt.is_none() {
             Item::Raw(Box::new(entry))
         } else {
-            let row = digest(entry);
+            let mut row = digest(entry);
             limits.charge(&row.e.limits, row.spent());
+            if let Some(tx) = row.e.receipt.take() {
+                let _ = tx.send(Receipt { cost_nanos: row.cost, usage: row.usage.clone(), error: row.error.clone() });
+            }
             Item::Digested(Box::new(row), size)
         };
         let fits = self.waiting_bytes.fetch_add(size, Relaxed) + size <= MAX_WAITING_BYTES;

@@ -3,7 +3,7 @@ use crate::{
     balance::Attempt,
     crypto::VIRTUAL_KEY_PREFIX,
     limits::Refusal,
-    logs::{AttemptLog, Entry},
+    logs::{AttemptLog, Entry, Receipt},
     pricing,
     record::Capture,
     snapshot::{Api, Kind, NoRoute, Provider, Snapshot, VirtualKey},
@@ -29,6 +29,7 @@ use std::{
     task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 /// Lets a caller authenticate to us while `Authorization` is forwarded to the provider.
@@ -73,6 +74,10 @@ pub struct RelayError {
 }
 
 impl RelayError {
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self { status, code, message: message.into(), retry_after: None, raw: None, hopeless: false }
     }
@@ -155,7 +160,6 @@ fn authenticate<'s>(snap: &'s Snapshot, headers: &HeaderMap) -> Result<&'s Arc<V
 }
 
 async fn relay(state: AppState, api: Api, req: Request) -> Result<Response, RelayError> {
-    let started = Instant::now();
     let snap = state.snapshot.load_full();
     let (parts, body) = req.into_parts();
     let key = authenticate(&snap, &parts.headers)?;
@@ -166,6 +170,22 @@ async fn relay(state: AppState, api: Api, req: Request) -> Result<Response, Rela
             RelayError::new(StatusCode::BAD_REQUEST, "invalid_body", "The request body could not be read")
         }
     })?;
+    send(state, &snap, key, api, &parts.headers, parts.uri.query(), body, None).await
+}
+
+/// Relays a request for a key. `receipt` hears what it cost once the reply has ended.
+#[allow(clippy::too_many_arguments)]
+pub async fn send(
+    state: AppState,
+    snap: &Snapshot,
+    key: &VirtualKey,
+    api: Api,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    body: Bytes,
+    receipt: Option<oneshot::Sender<Receipt>>,
+) -> Result<Response, RelayError> {
+    let started = Instant::now();
     let ask = Ask::read(&body)?;
     let settings = snap.org(key.org_id);
     let entry = Entry {
@@ -191,14 +211,15 @@ async fn relay(state: AppState, api: Api, req: Request) -> Result<Response, Rela
         response: None,
         log_content: settings.log_content,
         request: settings.log_content.then(|| body.clone()),
-        headers: settings.log_headers.then(|| describe_headers(&parts.headers)),
+        headers: settings.log_headers.then(|| describe_headers(headers)),
         request_bytes: body.len(),
         limits: key.limits.clone(),
+        receipt,
     };
     // From here on, dropping the log in any way still records the request.
     let mut log = Log::new(state.clone(), started, entry);
-    let call = Call { state: &state, api, ask: &ask, body: &body, headers: &parts.headers, query: parts.uri.query() };
-    let result = call.run(&snap, key, &mut log).await;
+    let call = Call { state: &state, api, ask: &ask, body: &body, headers, query };
+    let result = call.run(snap, key, &mut log).await;
     match result {
         // The body carries the log and finishes it when the last byte has gone out.
         Ok(reply) => Ok(reply.respond(log, api, &ask, started)),

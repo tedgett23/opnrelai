@@ -417,6 +417,7 @@ impl Visit {
             headers: settings.log_headers.then(|| describe_headers(&self.headers)),
             // Only the calls it makes count.
             limits: Arc::from([]),
+            receipt: None,
         };
         let mut log = Log::new(self.state.clone(), Instant::now(), entry);
         let visit = self.scripted(id);

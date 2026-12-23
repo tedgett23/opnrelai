@@ -8,8 +8,15 @@ use sqlx::{PgConnection, types::Json};
 use std::{collections::HashMap, fmt, time::Duration};
 use uuid::Uuid;
 
-/// Prices by model, by LiteLLM's name for the provider.
-type PriceList = HashMap<String, HashMap<String, Price>>;
+/// What the public list says, by LiteLLM's name for the provider.
+type PriceList = HashMap<String, Listed>;
+
+#[derive(Default)]
+struct Listed {
+    prices: HashMap<String, Price>,
+    /// How many tokens a model can read.
+    contexts: HashMap<String, i64>,
+}
 
 /// Custom endpoints the price list knows, and what it calls them.
 const HOSTS: &[(&str, &str)] = &[
@@ -116,13 +123,13 @@ async fn refresh_list(state: &AppState, url: &str) -> Result<usize> {
     ensure!(res.status().is_success(), "the server answered {}", res.status());
     let body = body(res, 64).await?;
     let list = tokio::task::spawn_blocking(move || read_list(&body)).await??;
-    let count = list.values().map(HashMap::len).sum();
+    let count = list.values().map(|l| l.prices.len()).sum();
     ensure!(count > 0, "it has no prices for any provider we know");
     let mut tx = state.db.begin().await?;
-    for (provider, prices) in &list {
-        let q = "insert into price_list (provider, prices) values ($1, $2)
-                 on conflict (provider) do update set prices = excluded.prices";
-        sqlx::query(q).bind(provider).bind(Json(prices)).execute(&mut *tx).await?;
+    for (provider, l) in &list {
+        let q = "insert into price_list (provider, prices, contexts) values ($1, $2, $3)
+                 on conflict (provider) do update set prices = excluded.prices, contexts = excluded.contexts";
+        sqlx::query(q).bind(provider).bind(Json(&l.prices)).bind(Json(&l.contexts)).execute(&mut *tx).await?;
     }
     let providers: Vec<(Uuid, String, String)> =
         sqlx::query_as("select id, kind, base_url from providers order by id").fetch_all(&mut *tx).await?;
@@ -137,32 +144,34 @@ async fn refresh_list(state: &AppState, url: &str) -> Result<usize> {
 
 /// Copies what the price list says about a provider's models to them.
 async fn apply_list(tx: &mut PgConnection, id: Uuid, kind: Kind, base_url: &str) -> Result<()> {
-    let prices: Option<Json<HashMap<String, Price>>> =
-        sqlx::query_scalar("select prices from price_list where provider = $1")
-            .bind(list_name(kind, base_url))
-            .fetch_optional(&mut *tx)
-            .await?;
-    let prices = prices.map(|p| p.0).unwrap_or_default();
-    let models: Vec<(String, Option<Json<Price>>)> =
-        sqlx::query_as("select model, catalog_price from provider_models where provider_id = $1")
+    type Row = (Json<HashMap<String, Price>>, Json<HashMap<String, i64>>);
+    let listed: Option<Row> = sqlx::query_as("select prices, contexts from price_list where provider = $1")
+        .bind(list_name(kind, base_url))
+        .fetch_optional(&mut *tx)
+        .await?;
+    let (prices, contexts) = listed.map(|(p, c)| (p.0, c.0)).unwrap_or_default();
+    let models: Vec<(String, Option<Json<Price>>, Option<i64>)> =
+        sqlx::query_as("select model, catalog_price, catalog_context from provider_models where provider_id = $1")
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
-    let (mut names, mut values) = (Vec::new(), Vec::new());
-    for (model, old) in models {
+    let (mut names, mut values, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
+    for (model, old, old_size) in models {
         // Gemini lists its models as `models/name`.
-        let new = prices.get(model.strip_prefix("models/").unwrap_or(&model));
-        if old.as_ref().map(|p| &p.0) != new {
+        let name = model.strip_prefix("models/").unwrap_or(&model);
+        let (new, size) = (prices.get(name), contexts.get(name).copied());
+        if old.as_ref().map(|p| &p.0) != new || old_size != size {
+            sizes.push(size);
             values.push(new.map(|p| Json(p.clone())));
             names.push(model);
         }
     }
     // Even an update of nothing would make every node reload.
     if !names.is_empty() {
-        let q = "update provider_models m set catalog_price = t.price
-                 from unnest($2::text[], $3::jsonb[]) as t (model, price)
+        let q = "update provider_models m set catalog_price = t.price, catalog_context = t.context
+                 from unnest($2::text[], $3::jsonb[], $4::bigint[]) as t (model, price, context)
                  where m.provider_id = $1 and m.model = t.model";
-        sqlx::query(q).bind(id).bind(names).bind(values).execute(&mut *tx).await?;
+        sqlx::query(q).bind(id).bind(names).bind(values).bind(sizes).execute(&mut *tx).await?;
     }
     Ok(())
 }
@@ -189,7 +198,10 @@ fn read_list(body: &[u8]) -> Result<PriceList> {
                 }
                 let model = name.strip_prefix(provider).and_then(|n| n.strip_prefix('/')).unwrap_or(&name);
                 if let Some(price) = list_price(&m) {
-                    out.entry(provider.into()).or_default().insert(model.into(), price);
+                    out.entry(provider.into()).or_default().prices.insert(model.into(), price);
+                }
+                if let Some(size) = context(&m) {
+                    out.entry(provider.into()).or_default().contexts.insert(model.into(), size);
                 }
             }
             Ok(out)
@@ -220,6 +232,13 @@ fn list_price(m: &Value) -> Option<Price> {
         p.long = price(&format!("_above_{size}k_tokens"), Some(&p)).map(|l| l.long_above(size * 1000));
     }
     p.usable()
+}
+
+/// How many tokens a model can read, under any of the names lists use for it.
+fn context(m: &Value) -> Option<i64> {
+    let names = ["context_length", "context_window", "max_model_len", "max_input_tokens", "max_context_length"];
+    let own = names.iter().find_map(|k| m[k].as_i64());
+    own.or(m["metadata"]["context_length"].as_i64()).filter(|n| *n > 0)
 }
 
 // ---- A provider's own list ----
@@ -303,11 +322,12 @@ pub async fn sync(state: &AppState, id: Uuid, automatic: bool) -> Result<()> {
     }
     let list: List =
         serde_json::from_slice(&body).context("The provider returned a model list in an unknown format")?;
-    let (mut models, mut prices) = (Vec::new(), Vec::new());
+    let (mut models, mut prices, mut contexts) = (Vec::new(), Vec::new(), Vec::new());
     for m in &list.data {
         let name = m["id"].as_str().context("The provider returned a model list in an unknown format")?;
         models.push(name.to_owned());
         prices.push(own_price(m).map(Json));
+        contexts.push(context(m));
     }
     let mut tx = state.db.begin().await?;
     if automatic && models.is_empty() {
@@ -329,13 +349,15 @@ pub async fn sync(state: &AppState, id: Uuid, automatic: bool) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "insert into provider_models (provider_id, model, list_price)
-         select distinct on (m) $1, m, p from unnest($2::text[], $3::jsonb[]) as t (m, p)
-         on conflict (provider_id, model) do update set listed = true, list_price = excluded.list_price",
+        "insert into provider_models (provider_id, model, list_price, context)
+         select distinct on (m) $1, m, p, c from unnest($2::text[], $3::jsonb[], $4::bigint[]) as t (m, p, c)
+         on conflict (provider_id, model)
+         do update set listed = true, list_price = excluded.list_price, context = excluded.context",
     )
     .bind(id)
     .bind(&models)
     .bind(&prices)
+    .bind(&contexts)
     .execute(&mut *tx)
     .await?;
     apply_list(&mut tx, id, kind, &base).await?;
@@ -360,7 +382,7 @@ mod tests {
         let list = json!({
             "sample_spec": { "litellm_provider": "one of these", "mode": "chat", "input_cost_per_token": 0 },
             "gpt": { "litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 2.5e-6, "output_cost_per_token": 1e-5,
-                "cache_read_input_token_cost": 1.25e-6, "input_cost_per_token_above_272k_tokens": 5e-6,
+                "cache_read_input_token_cost": 1.25e-6, "max_input_tokens": 400000, "input_cost_per_token_above_272k_tokens": 5e-6,
                 "input_cost_per_token_above_272k_tokens_priority": 9e-6, "input_cost_per_token_above_500k_tokens": 7e-6 },
             "groq/meta/llama": { "provider": "groq", "mode": "chat", "input_cost_per_token": 5.9e-7, "output_cost_per_token": 7.9e-7 },
             "groq/voice": { "provider": "groq", "mode": "audio_speech", "input_cost_per_token": 1 },
@@ -368,13 +390,14 @@ mod tests {
             "free-form": { "litellm_provider": "openai", "mode": "chat" },
         });
         let list = read_list(list.to_string().as_bytes()).unwrap();
-        assert_eq!((list.len(), list["openai"].len(), list["groq"].len()), (2, 1, 1));
-        let gpt = &list["openai"]["gpt"];
+        assert_eq!((list.len(), list["openai"].prices.len(), list["groq"].prices.len()), (2, 1, 1));
+        assert_eq!((list["openai"].contexts["gpt"], list["groq"].contexts.len()), (400_000, 0));
+        let gpt = &list["openai"].prices["gpt"];
         assert_eq!((gpt.input, gpt.output, gpt.cache_read), (2.5, 10.0, Some(1.25)));
         let long = gpt.long.as_ref().unwrap();
         // What the long price does not mention stays as it was.
         assert_eq!((long.above, long.price.input, long.price.output), (272_000, 5.0, 10.0));
-        assert_eq!(list["groq"]["meta/llama"].input, 0.59);
+        assert_eq!(list["groq"].prices["meta/llama"].input, 0.59);
         assert!(read_list(b"[]").is_err() && read_list(b"<html>").is_err());
     }
 
