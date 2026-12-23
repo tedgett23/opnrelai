@@ -1,5 +1,7 @@
 import { redirect } from '@sveltejs/kit';
 import { api, chooseOrg, chosenOrg, type Perm, type Status } from '#lib/api.ts';
+// Sets the colors before anything is drawn, on the sign-in page too.
+import '#lib/theme.svelte.ts';
 import type { LayoutLoad } from './$types';
 
 export const ssr = false;

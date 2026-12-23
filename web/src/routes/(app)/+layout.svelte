@@ -3,12 +3,14 @@
 	import { page } from '$app/state';
 	import favicon from '#lib/assets/favicon.svg';
 	import { api, chooseOrg } from '#lib/api.ts';
-	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogOut, Plug, ScrollText, Settings, ShieldCheck, Server, Split, UsersRound, Wrench } from '@lucide/svelte';
+	import * as theme from '#lib/theme.svelte.ts';
+	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Plug, ScrollText, Settings, ShieldCheck, Server, Split, Sun, UsersRound, Wrench } from '@lucide/svelte';
 	import type { LayoutProps } from './$types';
 	let { children, data }: LayoutProps = $props();
 
 	let open = $state(false);
 	afterNavigate(() => (open = false));
+	const ThemeIcon = $derived({ system: Monitor, light: Sun, dark: Moon }[theme.current()]);
 
 	const groups = $derived([
 		{
@@ -80,6 +82,7 @@
 					<a href="/account" class="block truncate text-xs font-medium hover:text-accent" title="Your account">{data.status.user?.email}</a>
 					<p class="text-xs text-muted">Version {data.status.version}</p>
 				</div>
+				<button class="icon-btn" onclick={theme.next} aria-label="Theme: {theme.current()}. Change it" title="Theme: {theme.current()}"><ThemeIcon size={16} /></button>
 				<button class="icon-btn" onclick={logout} aria-label="Sign out" title="Sign out"><LogOut size={16} /></button>
 			</div>
 		</div>

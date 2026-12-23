@@ -33,6 +33,10 @@
 	--warn-soft: light-dark(#fff6e5, #2b2212);
 }
 
+/* Has to be here and not a style set by a script: the build rewrites light-dark() for older browsers. */
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='dark'] { color-scheme: dark; }
+
 @layer base {
 	body { @apply bg-page text-ink text-sm antialiased; }
 	button:not(:disabled) { cursor: pointer; }
