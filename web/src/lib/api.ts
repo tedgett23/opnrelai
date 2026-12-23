@@ -41,7 +41,7 @@ export type Person = Access & {
 };
 export type Account = { id: string; email: string; name: string; is_admin: boolean; disabled: boolean; pending: boolean; orgs: string[]; sso: string[] };
 export type OwnAccount = { has_password: boolean; sso: { id: string; name: string; linked: boolean }[] };
-export type SsoRule = { group_name: string; org_id: string; team_id: string | null; role: Role; role_id: string | null };
+export type SsoRule = { group_name: string; org_id: string; team_id: string | null; role: Role; role_id: string | null; team_from_group: boolean };
 export type Sso = {
 	id: string;
 	name: string;
@@ -64,7 +64,7 @@ export type SsoResult = {
 	groups: string[];
 	/** Whether the claim was there at all. */
 	found: boolean;
-	places: { orgs: { org_id: string; role: Role; role_id: string | null }[]; teams: { org_id: string; team_id: string; role: Role }[] };
+	places: { orgs: { org_id: string; role: Role; role_id: string | null }[]; teams: { org_id: string; team_id: string; role: Role }[]; new_teams: { org_id: string; name: string; role: Role }[] };
 	problems: string[];
 };
 export type CustomRole = { id: string; name: string; permissions: Perm[]; people: number };

@@ -488,3 +488,61 @@ async fn connections_are_set_up_and_tried_out() {
     }
     db.drop().await;
 }
+
+#[tokio::test]
+async fn teams_are_made_from_groups() {
+    let db = Db::new().await;
+    let (n, idp, id, org, _) = ready(&db).await;
+    let rules =
+        json!([{ "group_name": "ai-*", "org_id": org, "team_id": null, "role": "member", "team_from_group": true }]);
+    let mut body = idp.connection(rules.clone());
+    n.ok("PUT", &format!("/sso/{id}"), body.clone()).await;
+    let teams = async || {
+        let all = n.ok("GET", "/teams", Value::Null).await;
+        let all = all.as_array().unwrap().iter().map(|t| {
+            (
+                t["name"].as_str().unwrap().to_owned(),
+                t["members"].as_array().unwrap().len(),
+                t["id"].as_str().unwrap().to_owned(),
+            )
+        });
+        all.collect::<Vec<_>>()
+    };
+    let names = |t: &[(String, usize, String)]| t.iter().map(|t| format!("{}:{}", t.0, t.1)).collect::<Vec<_>>();
+    let says = |sub: &str, groups: Value| {
+        idp.says(json!({ "sub": sub, "email": format!("{sub}@example.com"), "groups": groups }));
+    };
+
+    // Trying rules says what would be made, and makes nothing. Nor does someone who is turned away.
+    let ask = json!({ "id": id, "sample": r#"{"groups":["ai-lab","wiki"]}"#, "issuer": "x", "groups_claim": "groups", "domains": [], "trust_email": true, "rules": rules });
+    let result = n.ok("POST", "/sso/try", ask).await;
+    assert_eq!(result["places"]["new_teams"], json!([{ "org_id": org, "name": "ai-lab", "role": "member" }]));
+    idp.says(json!({ "sub": "x", "email": "admin@example.com", "groups": ["ai-lab"] }));
+    refused(&n, &idp, &id, "install administrator").await;
+    assert_eq!(names(&teams().await), ["Engineering:0"]);
+
+    // The next person of a new group joins the same team.
+    says("ada", json!(["ai-lab", "wiki"]));
+    let (state, cookie) = begin(&n, &idp, &id, "sign_in", "").await;
+    let first = come_back(&n, &format!("code=good&state={state}"), &cookie).await;
+    assert_eq!(first.page, "/", "{first:?}");
+    says("bob", json!(["ai-lab", "ai-ops"]));
+    enter(&n, &idp, &id).await;
+    let now = teams().await;
+    assert_eq!(names(&now), ["ai-lab:2", "ai-ops:1", "Engineering:0"]);
+
+    // Renamed here, it still stands for the same group.
+    n.ok("PATCH", &format!("/teams/{}", now[0].2), json!({ "name": "Research" })).await;
+    enter(&n, &idp, &id).await;
+    assert_eq!(names(&teams().await), ["ai-ops:1", "Engineering:0", "Research:2"]);
+
+    // Leaving the group means leaving the team, which stays.
+    says("bob", json!(["ai-lab"]));
+    enter(&n, &idp, &id).await;
+    assert_eq!(names(&teams().await), ["ai-ops:0", "Engineering:0", "Research:2"]);
+
+    let team = now[0].2.clone();
+    body["rules"][0]["team_id"] = team.into();
+    assert_eq!(n.api("PUT", &format!("/sso/{id}"), body).await.0, 400);
+    db.drop().await;
+}

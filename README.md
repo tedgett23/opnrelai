@@ -2,7 +2,7 @@
 
 A self-hosted AI gateway: one endpoint, compatible with OpenAI and Anthropic clients, in front of your model providers. Apache 2.0, with no paid tier.
 
-**Status: early development.** Working today: OpenAI, Anthropic, OpenRouter and custom OpenAI-compatible providers, streaming, routes with fallbacks, virtual keys, costs, request logs with a conversation view, a dashboard, organizations, teams, roles, budgets and rate limits, an audit log, an MCP gateway, single sign-on with OpenID Connect, and running several nodes. SAML and SCIM are planned but not built yet. The database schema may change without a migration path until the first release.
+**Status: early development.** Working today: OpenAI, Anthropic, OpenRouter and custom OpenAI-compatible providers, streaming, routes with fallbacks, virtual keys, costs, request logs with a conversation view, a dashboard, organizations, teams, roles, budgets and rate limits, an audit log, an MCP gateway, single sign-on with OpenID Connect, and running several nodes. The database schema may change without a migration path until the first release.
 
 ## Run it
 
@@ -59,6 +59,7 @@ If Postgres is down, up to 20,000 logs (or 256 MB) wait in memory on each node. 
 Works with OpenID Connect providers such as Authentik, Keycloak, Entra ID, Okta, Zitadel and Google. Create an application there with the redirect address `https://YOUR-ADDRESS/api/sso/callback`, then add it under *Single sign-on*. Passwords keep working.
 
 - **Rules** turn groups into places: a group gives a role in an organization, or in one of its teams. `*` is a wildcard, and alone it matches everyone. If two rules give different roles in the same place, the first counts. Someone no rule matches is turned away.
+- **Teams from groups.** A rule can lead to a team named after the group, made when its first member signs in. Use a pattern such as `ai-*`, because many providers send every group someone has. Teams can be renamed here, and stay when they are empty. A group renamed at the provider gets a new team. Set limits on new teams yourself.
 - **Trying rules.** Paste a token or its claims into the form, or do a test sign-in to fetch your own. Neither changes anything.
 - **Every sign-in** looks at the groups again and gives or takes places. Losing a place deletes the personal keys that belong to it. Places given by hand are never changed.
 - **Until the next sign-in** nothing changes: someone removed at the provider keeps their keys, and a session of up to a day. Switch their account off here to end both at once.

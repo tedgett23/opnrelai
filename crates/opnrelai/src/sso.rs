@@ -45,6 +45,9 @@ pub struct Rule {
     team_id: Option<Uuid>,
     role: String,
     role_id: Option<Uuid>,
+    /// Leads to a team for each group that matches, made when first needed.
+    #[serde(default)]
+    team_from_group: bool,
 }
 
 /// Where someone's groups say they belong.
@@ -52,6 +55,26 @@ pub struct Rule {
 struct Places {
     orgs: Vec<OrgPlace>,
     teams: Vec<TeamPlace>,
+    /// Teams that have to be made first.
+    new_teams: Vec<NewTeam>,
+    /// Org, group and the team that stands for it.
+    #[serde(skip)]
+    stand_for: Vec<(Uuid, String, Uuid)>,
+}
+
+impl Places {
+    fn join(&mut self, r: &Rule, team_id: Uuid) {
+        if !self.teams.iter().any(|t| t.team_id == team_id) {
+            self.teams.push(TeamPlace { org_id: r.org_id, team_id, role: r.role.clone() });
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct NewTeam {
+    org_id: Uuid,
+    name: String,
+    role: String,
 }
 
 #[derive(Debug, PartialEq, Serialize, sqlx::FromRow)]
@@ -68,25 +91,81 @@ struct TeamPlace {
     role: String,
 }
 
+/// The teams that groups can lead to by name.
+#[derive(Default)]
+struct Teams {
+    /// Org, group and team, from earlier sign-ins.
+    known: Vec<(Uuid, String, Uuid)>,
+    /// Org, name and team.
+    named: Vec<(Uuid, String, Uuid)>,
+}
+
+impl Teams {
+    async fn load(state: &AppState, connection: Option<Uuid>, rules: &[Rule]) -> Result<Self> {
+        let orgs: Vec<Uuid> = rules.iter().filter(|r| r.team_from_group).map(|r| r.org_id).collect();
+        if orgs.is_empty() {
+            return Ok(Self::default());
+        }
+        let known = sqlx::query_as("select org_id, group_name, team_id from sso_teams where connection_id = $1")
+            .bind(connection)
+            .fetch_all(&state.db)
+            .await?;
+        let named = sqlx::query_as("select org_id, name, id from teams where org_id = any($1) order by created_at, id")
+            .bind(orgs)
+            .fetch_all(&state.db)
+            .await?;
+        Ok(Self { known, named })
+    }
+
+    fn find(&self, org: Uuid, group: &str) -> Option<Uuid> {
+        let known = self.known.iter().find(|(o, g, _)| *o == org && g == group);
+        let named = || self.named.iter().find(|(o, n, _)| *o == org && same_name(n, group));
+        known.or_else(named).map(|(_, _, team)| *team)
+    }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Whether a team can be called this.
+fn can_name_team(group: &str) -> bool {
+    !group.trim().is_empty() && group.chars().count() <= 100 && !group.contains(char::is_control)
+}
+
 /// The first rule that matches decides the role in each org and each team.
-fn places(rules: &[Rule], groups: &[String]) -> Places {
+fn places(rules: &[Rule], groups: &[String], teams: &Teams) -> Places {
     let mut out = Places::default();
-    let hits = || rules.iter().filter(|r| r.group_name == "*" || groups.iter().any(|g| glob(&r.group_name, g)));
-    for r in hits() {
-        match r.team_id {
-            Some(team_id) if !out.teams.iter().any(|t| t.team_id == team_id) => {
-                out.teams.push(TeamPlace { org_id: r.org_id, team_id, role: r.role.clone() });
+    for r in rules {
+        if r.team_from_group {
+            for g in groups.iter().filter(|g| glob(&r.group_name, g) && can_name_team(g)) {
+                let team = teams.find(r.org_id, g);
+                match team {
+                    Some(team_id) => out.join(r, team_id),
+                    None if !out.new_teams.iter().any(|t| t.org_id == r.org_id && same_name(&t.name, g)) => {
+                        out.new_teams.push(NewTeam { org_id: r.org_id, name: g.clone(), role: r.role.clone() });
+                    }
+                    None => {}
+                }
+                if let Some(team) = team {
+                    out.stand_for.push((r.org_id, g.clone(), team));
+                }
             }
-            None if !out.orgs.iter().any(|o| o.org_id == r.org_id) => {
-                out.orgs.push(OrgPlace { org_id: r.org_id, role: r.role.clone(), role_id: r.role_id });
+        } else if r.group_name == "*" || groups.iter().any(|g| glob(&r.group_name, g)) {
+            match r.team_id {
+                Some(team_id) => out.join(r, team_id),
+                None if !out.orgs.iter().any(|o| o.org_id == r.org_id) => {
+                    out.orgs.push(OrgPlace { org_id: r.org_id, role: r.role.clone(), role_id: r.role_id });
+                }
+                None => {}
             }
-            _ => {}
         }
     }
     // Being in a team takes being in its org.
-    for t in &out.teams {
-        if !out.orgs.iter().any(|o| o.org_id == t.org_id) {
-            out.orgs.push(OrgPlace { org_id: t.org_id, role: "member".into(), role_id: None });
+    let needed = out.teams.iter().map(|t| t.org_id).chain(out.new_teams.iter().map(|t| t.org_id));
+    for org_id in needed.collect::<Vec<_>>() {
+        if !out.orgs.iter().any(|o| o.org_id == org_id) {
+            out.orgs.push(OrgPlace { org_id, role: "member".into(), role_id: None });
         }
     }
     out
@@ -250,7 +329,7 @@ impl Connection {
     }
 
     async fn rules(&self, state: &AppState) -> Result<Vec<Rule>, sqlx::Error> {
-        let q = "select group_name, org_id, team_id, role, role_id from sso_rules where connection_id = $1 order by position";
+        let q = "select group_name, org_id, team_id, role, role_id, team_from_group from sso_rules where connection_id = $1 order by position";
         sqlx::query_as(q).bind(self.id).fetch_all(&state.db).await
     }
 }
@@ -543,7 +622,8 @@ async fn admit(state: &AppState, c: &Connection, claims: &Value) -> Result<Uuid>
     terms.check_domain(claims).map_err(ApiError::Invalid)?;
     let subject = claims["sub"].as_str().unwrap_or_default();
     let name = claims["name"].as_str().unwrap_or_default().trim().chars().take(100).collect::<String>();
-    let wanted = places(&c.rules(state).await?, &groups(claims, &c.groups_claim));
+    let rules = c.rules(state).await?;
+    let mut wanted = places(&rules, &groups(claims, &c.groups_claim), &Teams::load(state, Some(c.id), &rules).await?);
     let email = terms.email(claims);
 
     let mut tx = state.db.begin().await?;
@@ -608,6 +688,7 @@ async fn admit(state: &AppState, c: &Connection, claims: &Value) -> Result<Uuid>
     .fetch_optional(&mut *tx)
     .await?;
     user.email = fresh.unwrap_or(user.email);
+    make_teams(&mut tx, c, &user, &mut wanted).await?;
     place(&mut tx, c, &user, &wanted).await?;
     let belongs: bool = sqlx::query_scalar("select exists(select 1 from org_members where user_id = $1)")
         .bind(user.id)
@@ -620,6 +701,43 @@ async fn admit(state: &AppState, c: &Connection, claims: &Value) -> Result<Uuid>
         return Err(ApiError::Invalid(NO_PLACE.into()));
     }
     Ok(user.id)
+}
+
+/// Makes the teams that are missing, and remembers which group each team stands for.
+async fn make_teams(tx: &mut PgConnection, c: &Connection, user: &User, wanted: &mut Places) -> Result<()> {
+    for t in std::mem::take(&mut wanted.new_teams) {
+        let made = sqlx::query(
+            "insert into teams (id, org_id, name) values ($1, $2, $3) on conflict (org_id, name) do nothing",
+        )
+        .bind(Uuid::now_v7())
+        .bind(t.org_id)
+        .bind(&t.name)
+        .execute(&mut *tx)
+        .await?;
+        // Someone else in the group may have just signed in too.
+        let team_id: Uuid = sqlx::query_scalar("select id from teams where org_id = $1 and name = $2")
+            .bind(t.org_id)
+            .bind(&t.name)
+            .fetch_one(&mut *tx)
+            .await?;
+        if made.rows_affected() > 0 {
+            audit(tx, user, Some(t.org_id), "team.create", &t.name, json!({ "sign_in": c.name })).await?;
+        }
+        wanted.teams.push(TeamPlace { org_id: t.org_id, team_id, role: t.role });
+        wanted.stand_for.push((t.org_id, t.name, team_id));
+    }
+    for (org, group, team) in &wanted.stand_for {
+        sqlx::query(
+            "insert into sso_teams (connection_id, org_id, group_name, team_id) values ($1, $2, $3, $4) on conflict do nothing",
+        )
+        .bind(c.id)
+        .bind(org)
+        .bind(group)
+        .bind(team)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn attach(tx: &mut PgConnection, c: &Connection, subject: &str, user: &User) -> Result<()> {
@@ -785,7 +903,7 @@ pub struct View {
 const SELECT: &str = "select c.id, c.name, c.issuer, c.client_id, c.secret_enc is not null as has_secret, c.scopes, c.groups_claim,
         c.domains, c.trust_email, c.enabled, c.sample_enc is not null as has_sample,
         (select coalesce(jsonb_agg(jsonb_build_object('group_name', r.group_name, 'org_id', r.org_id, 'team_id', r.team_id,
-            'role', r.role, 'role_id', r.role_id) order by r.position), '[]') from sso_rules r where r.connection_id = c.id) as rules,
+            'role', r.role, 'role_id', r.role_id, 'team_from_group', r.team_from_group) order by r.position), '[]') from sso_rules r where r.connection_id = c.id) as rules,
         (select count(*) from sso_identities i where i.connection_id = c.id) as people
      from sso_connections c order by c.created_at, c.id";
 
@@ -849,7 +967,10 @@ impl Edit {
             if !matches!(r.role.as_str(), "admin" | "member") {
                 return bad("Unknown role");
             }
-            if r.role_id.is_some() && (r.team_id.is_some() || r.role == "admin") {
+            if r.team_from_group && r.team_id.is_some() {
+                return bad("A rule leads to one team, or to teams named after groups");
+            }
+            if r.role_id.is_some() && (r.team_id.is_some() || r.team_from_group || r.role == "admin") {
                 return bad("Custom roles are for members of an organization");
             }
         }
@@ -889,8 +1010,8 @@ impl Edit {
         sqlx::query("delete from sso_rules where connection_id = $1").bind(id).execute(&mut *tx).await?;
         for (position, r) in (0i32..).zip(&self.rules) {
             sqlx::query(
-                "insert into sso_rules (connection_id, position, group_name, org_id, team_id, role, role_id)
-                 values ($1, $2, $3, $4, $5, $6, $7)",
+                "insert into sso_rules (connection_id, position, group_name, org_id, team_id, role, role_id, team_from_group)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
             )
             .bind(id)
             .bind(position)
@@ -899,6 +1020,7 @@ impl Edit {
             .bind(r.team_id)
             .bind(&r.role)
             .bind(r.role_id)
+            .bind(r.team_from_group)
             .execute(&mut *tx)
             .await?;
         }
@@ -971,6 +1093,8 @@ pub async fn sample(State(state): State<AppState>, _: Admin, Path(id): Path<Uuid
 
 #[derive(Deserialize)]
 pub struct Try {
+    /// The connection, once it has been saved.
+    id: Option<Uuid>,
     /// Claims as JSON, or a whole token.
     sample: String,
     #[serde(flatten)]
@@ -990,11 +1114,11 @@ fn read_sample(text: &str) -> Option<Value> {
 }
 
 /// Shows what rules would do, before they are saved.
-pub async fn try_rules(_: Admin, Json(req): Json<Try>) -> Result<Json<Value>> {
+pub async fn try_rules(State(state): State<AppState>, _: Admin, Json(req): Json<Try>) -> Result<Json<Value>> {
     let claims = read_sample(&req.sample)
         .ok_or_else(|| ApiError::Invalid("Paste an ID token, or its claims as a JSON object".into()))?;
     let groups = groups(&claims, &req.terms.groups_claim);
-    let places = places(&req.rules, &groups);
+    let places = places(&req.rules, &groups, &Teams::load(&state, req.id, &req.rules).await?);
     let mut problems: Vec<String> =
         [req.terms.email(&claims).err(), req.terms.check_domain(&claims).err()].into_iter().flatten().collect();
     if groups_left_out(&claims, &req.terms.groups_claim) {
@@ -1085,11 +1209,12 @@ mod tests {
             team_id: team.map(Uuid::from_u128),
             role: role.into(),
             role_id: None,
+            team_from_group: false,
         }
     }
 
     fn summary(rules: &[Rule], groups: &[&str]) -> String {
-        let p = places(rules, &groups.iter().map(|g| g.to_string()).collect::<Vec<_>>());
+        let p = places(rules, &groups.iter().map(|g| g.to_string()).collect::<Vec<_>>(), &Teams::default());
         let orgs = p.orgs.iter().map(|o| format!("{}:{}", o.org_id.as_u128(), o.role));
         let teams = p.teams.iter().map(|t| format!("{}/{}:{}", t.org_id.as_u128(), t.team_id.as_u128(), t.role));
         orgs.chain(teams).collect::<Vec<_>>().join(" ")
@@ -1111,6 +1236,33 @@ mod tests {
         assert_eq!(summary(&rules[..1], &["eng"]), "1:member 1/10:member", "a team brings its org");
         assert_eq!(summary(&rules[4..], &["ops-eu"]), "2:member 2/20:member");
         assert_eq!(summary(&rules[..3], &["Eng", "engineers"]), "", "names must match exactly");
+    }
+
+    #[test]
+    fn groups_can_name_teams() {
+        let by_name = |group: &str, role: &str| Rule { team_from_group: true, ..rule(group, 1, None, role) };
+        let id = Uuid::from_u128;
+        let teams = Teams {
+            known: vec![(id(1), "ai-old".into(), id(10))],
+            named: vec![
+                (id(1), "Renamed".into(), id(10)),
+                (id(1), "AI-ops".into(), id(11)),
+                (id(2), "ai-new".into(), id(20)),
+            ],
+        };
+        let run = |rules: &[Rule], groups: &[&str]| {
+            places(rules, &groups.iter().map(|g| g.to_string()).collect::<Vec<_>>(), &teams)
+        };
+        let p = run(&[by_name("ai-*", "member")], &["ai-old", "ai-ops", "ai-new", "ai-NEW", "wiki"]);
+        assert_eq!(p.teams.iter().map(|t| t.team_id.as_u128()).collect::<Vec<_>>(), [10, 11]);
+        assert_eq!(p.new_teams, [NewTeam { org_id: id(1), name: "ai-new".into(), role: "member".into() }]);
+        assert_eq!((p.orgs.len(), p.orgs[0].role.as_str()), (1, "member"));
+        // The first rule counts, whichever way it leads to the team.
+        let p = run(&[rule("ai-ops", 1, Some(11), "admin"), by_name("*", "member")], &["ai-ops"]);
+        assert_eq!((p.teams.len(), p.teams[0].role.as_str()), (1, "admin"));
+        // Unlike for other rules, being in no group is not enough.
+        assert_eq!(run(&[by_name("*", "member")], &[]), Places::default());
+        assert_eq!(run(&[by_name("*", "member")], &["", " ", "a\0b", &"x".repeat(101)]), Places::default());
     }
 
     #[test]

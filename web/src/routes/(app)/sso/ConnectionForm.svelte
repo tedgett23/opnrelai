@@ -23,12 +23,14 @@
 	let domains = $state(start?.domains.join(', ') ?? '');
 	let trust = $state(start?.trust_email ?? false), enabled = $state(start?.enabled ?? true);
 
+	/** Stands for a team named after the group. */
+	const NAMED = 'named';
 	/** `role` holds the id of a custom role, or the name of a built-in one. */
 	type Row = { n: number; group: string; org: string; team: string; role: string };
 	let next = 0;
 	// svelte-ignore state_referenced_locally
 	const blank = (): Row => ({ n: next++, group: '', org: orgs[0]?.id ?? '', team: '', role: 'member' });
-	let rows = $state<Row[]>(start ? start.rules.map((r) => ({ n: next++, group: r.group_name, org: r.org_id, team: r.team_id ?? '', role: r.role_id ?? r.role })) : [blank()]);
+	let rows = $state<Row[]>(start ? start.rules.map((r) => ({ n: next++, group: r.group_name, org: r.org_id, team: r.team_from_group ? NAMED : (r.team_id ?? ''), role: r.role_id ?? r.role })) : [blank()]);
 	const teams = (org: string) => orgs.find((o) => o.id === org)?.teams ?? [];
 	function move(i: number, by: number) {
 		const [row] = rows.splice(i, 1);
@@ -39,7 +41,7 @@
 	const terms = $derived({
 		issuer, groups_claim: claim, domains: domains.split(/[\s,]+/).filter(Boolean), trust_email: trust,
 		rules: rows.map((r) => ({
-			group_name: r.group, org_id: r.org, team_id: r.team || null,
+			group_name: r.group, org_id: r.org, team_id: r.team === NAMED ? null : r.team || null, team_from_group: r.team === NAMED,
 			...(r.role === 'admin' || r.role === 'member' ? { role: r.role, role_id: null } : { role: 'member', role_id: r.role })
 		}))
 	});
@@ -72,7 +74,7 @@
 	if (tested || start?.has_sample) api(`/sso/${id}/sample`).then((claims) => (sample = JSON.stringify(claims, null, 2)), () => {});
 	// Follows the rules as they are edited.
 	$effect(() => {
-		const body = { ...terms, sample };
+		const body = { ...terms, id: id || null, sample };
 		result = null;
 		problem = '';
 		if (!trying || !sample.trim()) return;
@@ -110,7 +112,7 @@
 					<div class="flex flex-wrap items-center gap-2 rounded-lg border border-line p-2">
 						<input class="field min-w-32 flex-1" aria-label="Group" required placeholder="Group" autocomplete="off" bind:value={r.group} />
 						{#if orgs.length > 1}<select class="field w-auto max-w-44" aria-label="Organization" bind:value={r.org} onchange={() => (r.team = '')}>{#each orgs as o (o.id)}<option value={o.id}>{o.name}</option>{/each}</select>{/if}
-						<select class="field w-auto max-w-44" aria-label="Team" bind:value={r.team} onchange={() => { if (r.role !== 'admin') r.role = 'member'; }}><option value="">No team</option>{#each teams(r.org) as t (t.id)}<option value={t.id}>{t.name}</option>{/each}</select>
+						<select class="field w-auto max-w-56" aria-label="Team" bind:value={r.team} onchange={() => { if (r.role !== 'admin') r.role = 'member'; }}><option value="">No team</option><option value={NAMED}>Named after the group</option>{#each teams(r.org) as t (t.id)}<option value={t.id}>{t.name}</option>{/each}</select>
 						<select class="field w-auto max-w-48" aria-label="Role" bind:value={r.role}>
 							<option value="member">Member</option>
 							{#if !r.team}{#each roles as c (c.id)}<option value={c.id}>{c.name}</option>{/each}{/if}
@@ -124,6 +126,7 @@
 					</div>
 				{:else}<p class="text-warn">Without a rule, only people you add by hand can sign in.</p>{/each}
 			</div>
+			{#if rows.some((r) => r.team === NAMED)}<p class="hint mt-2">A team is made for each matching group when its first member signs in, or an existing team with that name is used. New teams have no limits of their own.{#if rows.some((r) => r.team === NAMED && r.group.trim() === '*')}{' '}<span class="text-warn">With <code>*</code>, that is every group someone has, whatever it is for.</span>{/if}</p>{/if}
 			<button type="button" class="mt-2 inline-flex items-center gap-1 text-accent" onclick={() => rows.push(blank())}><Plus size={14} />Add rule</button>
 		</fieldset>
 
@@ -141,6 +144,7 @@
 						<dd>
 							{#each result.places.orgs as o (o.org_id)}<span class="block">{orgName(o.org_id)}: {roleName(o.role, o.role_id)}</span>{:else}Nothing{/each}
 							{#each result.places.teams as t (t.team_id)}<span class="block">{orgName(t.org_id)}, team {teams(t.org_id).find((x) => x.id === t.team_id)?.name}: {roleName(t.role)}</span>{/each}
+							{#each result.places.new_teams as t (t.org_id + t.name)}<span class="block">{orgName(t.org_id)}, new team {t.name}: {roleName(t.role)}</span>{/each}
 						</dd>
 					</dl>
 					{#each result.problems as p (p)}<p class="warning flex gap-2"><TriangleAlert size={16} class="mt-0.5 shrink-0" />{p}</p>{:else}<p class="flex items-center gap-2 text-accent"><CircleCheck size={16} />They could sign in.</p>{/each}
