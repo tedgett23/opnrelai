@@ -24,6 +24,7 @@ create table orgs (
     tools       text[],
     log_content boolean not null default false,      -- keep prompts and responses
     log_headers boolean not null default false,      -- keep request header values, credentials masked
+    show_keys   boolean not null default true,       -- virtual keys can be viewed after they are made
     created_at  timestamptz not null default now()
 );
 
@@ -45,11 +46,29 @@ create table roles (
     permissions text[] not null
 );
 
+-- Places people can sign in with, besides a password.
+create table sso_connections (
+    id           uuid primary key,
+    name         text not null unique,
+    issuer       text not null,
+    client_id    text not null,
+    secret_enc   bytea,
+    scopes       text not null,
+    groups_claim text not null,                 -- where groups are in the claims, such as realm_access.roles
+    domains      text[] not null default '{}',  -- of email addresses that may sign in; empty for all
+    trust_email  boolean not null default false,-- even if the provider does not say it checked them
+    enabled      boolean not null default true,
+    sample_enc   bytea,                         -- claims from the last test, to try rules on
+    created_at   timestamptz not null default now()
+);
+
 create table org_members (
     org_id  uuid not null references orgs on delete cascade,
     user_id uuid not null references users on delete cascade,
     role    text not null check (role in ('admin', 'member')),
     role_id uuid references roles on delete set null,    -- adds to what a member may do
+    -- which connection gave this place; null if it was given by hand, which signing in never changes
+    sso_id  uuid references sso_connections on delete set null,
     models  text[],
     tools   text[],
     primary key (org_id, user_id)
@@ -72,12 +91,48 @@ create table team_members (
     team_id uuid not null,
     user_id uuid not null,
     role    text not null check (role in ('admin', 'member')),
+    sso_id  uuid references sso_connections on delete set null,    -- as in org_members
     primary key (team_id, user_id),
     foreign key (org_id, team_id) references teams (org_id, id) on delete cascade,
     -- leaving the org means leaving its teams
     foreign key (org_id, user_id) references org_members (org_id, user_id) on delete cascade
 );
 create index team_members_user on team_members (user_id);
+
+-- Members of a group get a place in an org, or in one of its teams.
+create table sso_rules (
+    connection_id uuid not null references sso_connections on delete cascade,
+    position      int not null,
+    group_name    text not null,                -- `*` is a wildcard, and alone it matches everyone
+    org_id        uuid not null references orgs on delete cascade,
+    team_id       uuid,
+    role          text not null check (role in ('admin', 'member')),
+    role_id       uuid references roles on delete set null,
+    -- leads to a team for each group it matches, made when first needed
+    team_from_group boolean not null default false,
+    primary key (connection_id, position),
+    check (team_id is null or role_id is null),
+    check (not team_from_group or (team_id is null and role_id is null)),
+    foreign key (org_id, team_id) references teams (org_id, id) on delete cascade
+);
+
+create table sso_identities (
+    connection_id uuid not null references sso_connections on delete cascade,
+    subject       text not null,
+    user_id       uuid not null references users on delete cascade,
+    primary key (connection_id, subject),
+    unique (user_id, connection_id)
+);
+
+-- Which team stands for which group, so a team can be renamed here.
+create table sso_teams (
+    connection_id uuid not null references sso_connections on delete cascade,
+    org_id        uuid not null,
+    group_name    text not null,
+    team_id       uuid not null,
+    primary key (connection_id, org_id, group_name),
+    foreign key (org_id, team_id) references teams (org_id, id) on delete cascade
+);
 
 create table sessions (
     token_hash bytea primary key,
@@ -96,14 +151,25 @@ create table invites (
 );
 create index invites_user on invites (user_id);
 
+-- Wrong passwords in a row, shared by all nodes. The key is a hash of an account or a browser.
+create table sign_in_tries (
+    key     bytea primary key,
+    tries   int not null default 1,
+    ends_at timestamptz not null
+);
+create index sign_in_tries_end on sign_in_tries (ends_at);
+
 create table providers (
     id              uuid primary key,
     org_id          uuid references orgs on delete cascade,   -- null: shared by every org
     name            text not null check (name ~ '^[a-z0-9][a-z0-9._-]{0,62}$'),
-    kind            text not null check (kind in ('openai', 'anthropic', 'openrouter', 'custom')),
+    kind            text not null check (kind in (
+        'openai', 'anthropic', 'gemini', 'azure', 'bedrock', 'openrouter', 'groq', 'mistral', 'deepseek', 'xai',
+        'together', 'fireworks', 'deepinfra', 'cerebras', 'ollama', 'custom')),
     base_url        text not null,
     enabled         boolean not null default true,
     forward_headers text[] not null default '{}',
+    models          text[] not null default '{}',             -- named by hand; empty: ask the provider
     created_at      timestamptz not null default now(),
     unique nulls not distinct (org_id, name)
 );
@@ -120,12 +186,29 @@ create index provider_keys_provider on provider_keys (provider_id);
 
 -- Prices are JSON in the shape of pricing::Price, in USD per million tokens.
 create table provider_models (
-    provider_id  uuid not null references providers on delete cascade,
-    model        text not null,
-    listed       boolean not null default true,      -- false: only here to hold a custom price
-    list_price   jsonb,                              -- from the provider's own model list
-    custom_price jsonb,                              -- set by an administrator; always wins
+    provider_id     uuid not null references providers on delete cascade,
+    model           text not null,
+    listed          boolean not null default true,   -- false: only here to hold a custom price
+    list_price      jsonb,                           -- from the provider's own model list
+    catalog_price   jsonb,                           -- from the public price list
+    custom_price    jsonb,                           -- set by an administrator; beats both
+    custom_first    boolean not null default false,  -- the custom price also beats the cost the provider reports
+    context         bigint,                          -- how many tokens it can read, from the provider's own list
+    catalog_context bigint,                          -- the same from the public list
     primary key (provider_id, model)
+);
+
+-- The public price list, by LiteLLM's name for the provider: model to price, and model to context.
+create table price_list (
+    provider text primary key,
+    prices   jsonb not null,
+    contexts jsonb not null default '{}'
+);
+
+-- What is fetched daily. Whichever node gets to it first moves the time on and does the work.
+create table refreshes (
+    what   text primary key,
+    due_at timestamptz not null
 );
 
 -- A model name of your own, served by an ordered set of targets. Targets in the same tier share
@@ -159,6 +242,7 @@ create table virtual_keys (
     tools      text[],
     key_hash   bytea not null unique,
     key_hint   text not null,
+    key_enc    bytea,                                 -- to show it again; null if it cannot be
     enabled    boolean not null default true,
     expires_at timestamptz,
     created_at timestamptz not null default now(),
@@ -287,6 +371,29 @@ create table audit_log (
 );
 create index audit_log_org on audit_log (org_id, id desc);
 
+-- Conversations from the chat page. Only the person who had one can open it.
+create table chats (
+    id         uuid primary key,
+    org_id     uuid not null references orgs on delete cascade,
+    user_id    uuid not null references users on delete cascade,
+    title      text not null,
+    model      text not null,
+    servers    text[] not null,                     -- MCP servers switched on
+    allowed    text[] not null default '{}',        -- tools that may run without asking first
+    cost_nanos bigint,                              -- also counts replies that were replaced; null when no price is known
+    busy_until timestamptz,                         -- a node is writing a reply, and moves this on while it lives
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now()
+);
+create index chats_owner on chats (user_id, org_id, updated_at desc);
+
+create table chat_messages (
+    chat_id  uuid not null references chats on delete cascade,
+    position int not null,
+    message  json not null,                         -- not jsonb, which refuses some text
+    primary key (chat_id, position)
+);
+
 create function bump_config() returns trigger language plpgsql as $$
 declare v bigint;
 begin
@@ -349,6 +456,7 @@ create table request_log_bodies (
     headers  text,
     request  text,
     response text,
+    preview  text,       -- the start of the last message, or a tool's arguments, for the list of logs
     primary key (id, ts)
 ) partition by range (ts);
 
