@@ -640,6 +640,63 @@ async fn orgs_are_kept_apart() {
 }
 
 #[tokio::test]
+async fn keys_can_be_viewed_until_that_is_switched_off() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let (id, secret) = n.add_key().await;
+    let view = format!("/keys/{id}/reveal");
+    assert_eq!(n.ok("POST", &view, Value::Null).await["secret"], secret.as_str());
+    assert_eq!(n.ok("GET", "/audit", Value::Null).await["entries"][0]["action"], "key.view");
+
+    // Members cannot reach shared keys, and nobody but the owner can view a personal one.
+    let (ann, _) = n.person("ann@example.com", "", json!({})).await;
+    assert_eq!(ann.api("POST", &view, Value::Null).await.0, 404);
+    let own = ann.ok("POST", "/keys", json!({ "name": "own", "personal": true })).await;
+    assert_eq!(own["key"]["viewable"], true);
+    let own_view = format!("/keys/{}/reveal", own["key"]["id"].as_str().unwrap());
+    assert_eq!(ann.ok("POST", &own_view, Value::Null).await["secret"], own["secret"]);
+    assert_eq!(n.api("POST", &own_view, Value::Null).await.0, 403);
+    let listed = n.ok("GET", "/keys", Value::Null).await;
+    assert!(listed.as_array().unwrap().iter().all(|k| (k["viewable"] == true) == (k["id"] == id.as_str())));
+
+    assert_eq!(ann.api("PATCH", "/settings", json!({ "show_keys": false })).await.0, 403);
+    n.ok("PATCH", "/settings", json!({ "show_keys": false })).await;
+    let (hidden, _) = n.add_key().await;
+    // Turning it back on does not bring anything back.
+    n.ok("PATCH", "/settings", json!({ "show_keys": true })).await;
+    for path in [view, format!("/keys/{hidden}/reveal")] {
+        assert_eq!(n.api("POST", &path, Value::Null).await.0, 400);
+    }
+    assert_ne!(n.status_for(&secret).await, 401, "the key itself still works");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn keys_with_the_same_name_are_counted_apart() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    n.named_provider("p", "custom", &thousand_tokens().await, &[]).await;
+    let (a, a_secret) = n.add_key().await;
+    let (b, b_secret) = n.add_key().await;
+    for key in [&a_secret, &b_secret, &a_secret] {
+        assert_eq!(n.ask(key, "p/m").await, 200);
+    }
+    n.log(3).await;
+    n.ok("PATCH", &format!("/keys/{a}"), json!({ "name": "renamed" })).await;
+    n.ok("DELETE", &format!("/keys/{b}"), Value::Null).await;
+    assert_eq!(n.ask(&a_secret, "p/m").await, 200);
+    n.log(4).await;
+    let stats = n.ok("GET", "/stats", Value::Null).await;
+    let keys: Vec<_> =
+        stats["keys"].as_array().unwrap().iter().map(|k| (&k["id"], &k["name"], &k["requests"])).collect();
+    assert_eq!(keys, [(&json!(a), &json!("renamed"), &json!(3)), (&json!(b), &json!("test"), &json!(1))]);
+    assert!(stats["keys"][0]["key_hint"].is_string() && stats["keys"][1]["key_hint"].is_null());
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn old_records_are_cleaned_up() {
     let db = Db::new().await;
     let mut n = db.node(KEY_A).await.unwrap();

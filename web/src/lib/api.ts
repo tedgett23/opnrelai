@@ -64,7 +64,7 @@ export type Price = {
 export type Model = { model: string; price: Price | null; custom: boolean };
 export type Target = { provider_id: string; model: string; tier: number; weight: number };
 export type Route = { id: string; org_id: string | null; name: string; targets: Target[] };
-export type Settings = { log_content: boolean; log_headers: boolean; log_retention_days: number };
+export type Settings = { log_content: boolean; log_headers: boolean; show_keys: boolean; log_retention_days: number };
 export type Log = {
 	id: string;
 	/** The code mode script this was a part of. */
@@ -139,6 +139,7 @@ export type Connection = {
 	tools: { name: string; title: string | null; description: string }[];
 };
 export type Top = { name: string; requests: number; tokens: number; cost_nanos: number };
+export type TopKey = Top & { id: string; key_hint: string | null };
 export type Stats = {
 	totals: {
 		requests: number;
@@ -153,7 +154,7 @@ export type Stats = {
 	bucket: 'minute' | 'hour' | 'day';
 	series: { ts: string; requests: number; errors: number; cost_nanos: number }[];
 	models: Top[];
-	keys: Top[];
+	keys: TopKey[];
 	teams: Top[];
 	people: Top[];
 	tools: { name: string; calls: number; errors: number; p50_ms: number }[];
@@ -169,7 +170,14 @@ export type Key = Access & {
 	team: string | null;
 	user_id: string | null;
 	owner: string | null;
+	/** Whether you can have the full key shown. */
+	viewable: boolean;
 };
+
+/** The name of a key, with its last characters if another one in the list is called the same. */
+export function keyLabel(k: { id: string; name: string; key_hint: string | null }, all: { id: string; name: string }[]) {
+	return k.key_hint && all.some((o) => o.name === k.name && o.id !== k.id) ? `${k.name} ${k.key_hint.slice(-5)}` : k.name;
+}
 
 type Fetch = typeof fetch;
 

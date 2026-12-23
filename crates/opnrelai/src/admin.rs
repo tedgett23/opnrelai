@@ -46,6 +46,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/models", get(all_models))
         .route("/keys", get(keys::list).post(keys::create))
         .route("/keys/{id}", patch(keys::update).delete(keys::delete))
+        .route("/keys/{id}/reveal", post(keys::reveal))
         .route("/orgs", get(people::list_orgs).post(people::create_org))
         .route("/orgs/{id}", patch(people::update_org).delete(people::delete_org))
         .route("/teams", get(people::list_teams).post(people::create_team))
@@ -641,12 +642,14 @@ async fn all_models(State(state): State<AppState>, m: Member) -> Json<Value> {
 struct Settings {
     log_content: bool,
     log_headers: bool,
+    /// Whether virtual keys can be shown again after they are made.
+    show_keys: bool,
     /// For the whole install.
     log_retention_days: i32,
 }
 
 async fn get_settings(State(state): State<AppState>, m: Member) -> Result<Json<Settings>> {
-    let q = "select o.log_content, o.log_headers, i.log_retention_days from orgs o, instance i where o.id = $1";
+    let q = "select o.log_content, o.log_headers, o.show_keys, i.log_retention_days from orgs o, instance i where o.id = $1";
     Ok(Json(sqlx::query_as(q).bind(m.org).fetch_one(&state.db).await?))
 }
 
@@ -656,6 +659,8 @@ struct EditSettings {
     log_content: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_headers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    show_keys: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_retention_days: Option<i32>,
 }
@@ -670,14 +675,21 @@ async fn update_settings(state: State<AppState>, m: Member, Json(req): Json<Edit
     }
     let mut tx = state.db.begin().await?;
     let name: String = sqlx::query_scalar(
-        "update orgs set log_content = coalesce($1, log_content), log_headers = coalesce($2, log_headers)
-         where id = $3 returning name",
+        "update orgs set log_content = coalesce($1, log_content), log_headers = coalesce($2, log_headers),
+         show_keys = coalesce($3, show_keys) where id = $4 returning name",
     )
     .bind(req.log_content)
     .bind(req.log_headers)
+    .bind(req.show_keys)
     .bind(m.org)
     .fetch_one(&mut *tx)
     .await?;
+    if req.show_keys == Some(false) {
+        sqlx::query("update virtual_keys set key_enc = null where org_id = $1 and key_enc is not null")
+            .bind(m.org)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query("update instance set log_retention_days = coalesce($1, log_retention_days)")
         .bind(req.log_retention_days)
         .execute(&mut *tx)

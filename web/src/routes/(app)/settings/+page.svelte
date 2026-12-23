@@ -22,7 +22,7 @@
 		}
 	];
 
-	let confirming = $state<(typeof SWITCHES)[number] | null>(null);
+	let confirming = $state<(typeof SWITCHES)[number] | null>(null), hiding = $state(false);
 	let days = $derived(data.settings.log_retention_days);
 	let error = $state(''), done = $state(false);
 
@@ -30,6 +30,7 @@
 		error = '';
 		done = false;
 		confirming = null;
+		hiding = false;
 		try {
 			await api('/settings', 'PATCH', change);
 			done = true;
@@ -43,6 +44,11 @@
 		// Stays off until the warning is accepted.
 		e.currentTarget.checked = false;
 		confirming = s;
+	}
+	function toggleKeys(e: Event & { currentTarget: HTMLInputElement }) {
+		if (e.currentTarget.checked) return save({ show_keys: true });
+		e.currentTarget.checked = true;
+		hiding = true;
 	}
 </script>
 
@@ -61,8 +67,22 @@
 		<p class="hint w-full">Older logs are deleted within an hour of passing this age. This also limits how far back costs are shown, and applies to every organization.</p>
 	</form>{/if}
 </section>
+<section class="panel mt-6 max-w-2xl divide-y divide-line">
+	<h2 class="p-4 font-semibold">Virtual keys</h2>
+	<label class="flex cursor-pointer items-start gap-3 p-4">
+		<input class="mt-0.5" type="checkbox" checked={data.settings.show_keys} onchange={toggleKeys} />
+		<span><span class="block font-medium">Allow viewing keys after they are created</span><span class="text-muted">Whoever manages a shared key can view it. Personal keys can only be viewed by their owner. Each view is in the audit log.</span></span>
+	</label>
+</section>
 {#if error}<p class="mt-4 text-danger" role="alert">{error}</p>{:else if done}<p class="mt-4 text-accent" role="status">Settings saved.</p>{/if}
 
+{#if hiding}
+	<Modal title="Stop showing keys?" onclose={() => (hiding = false)}>
+		<p class="warning flex gap-2"><TriangleAlert size={16} class="mt-0.5 shrink-0" />The stored copies of this organization’s keys are deleted. Existing keys keep working, but can never be viewed again, even if you turn this back on.</p>
+		<p class="mt-3">New keys are shown once, when they are created.</p>
+		<div class="mt-5 flex justify-end gap-2"><button class="btn" onclick={() => (hiding = false)}>Cancel</button><button class="btn btn-primary" onclick={() => save({ show_keys: false })}>Delete copies and turn off</button></div>
+	</Modal>
+{/if}
 {#if confirming}
 	<Modal title="{confirming.title}?" onclose={() => (confirming = null)}>
 		<p class="warning flex gap-2"><TriangleAlert size={16} class="mt-0.5 shrink-0" />{confirming.warning}</p>

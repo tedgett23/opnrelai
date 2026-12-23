@@ -20,7 +20,7 @@ curl http://localhost:8080/v1/chat/completions \
 
 If container networking is unavailable, as in some LXC containers, build with `podman build --network=host -t localhost/opnrelai:latest .` and start with `podman compose -f compose.yaml -f compose.host.yaml up -d`.
 
-**Back up the master key.** Provider API keys are encrypted with it. Unless you set one (`MASTER_KEY` in `.env` for compose), it is generated as `master.key` in the `data` volume.
+**Back up the master key.** Provider API keys, and the copies of virtual keys that let you view them again, are encrypted with it. Unless you set one (`MASTER_KEY` in `.env` for compose), it is generated as `master.key` in the `data` volume.
 
 ## Using it
 

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto, invalidateAll } from '$app/navigation';
 	import { navigating, page } from '$app/state';
-	import { api, count, duration, message, money, RANGES, time, type Log } from '#lib/api.ts';
+	import { api, count, duration, keyLabel, message, money, RANGES, time, type Log } from '#lib/api.ts';
 	import Status from '#lib/components/Status.svelte';
 	import { CodeXml, RefreshCw, Search, Wrench } from '@lucide/svelte';
 	import type { PageProps } from './$types';
@@ -67,7 +67,7 @@
 	</label>
 	<select class="field w-auto" aria-label="Virtual key" value={params.get('key') ?? ''} onchange={(e) => filter('key', e.currentTarget.value)}>
 		<option value="">All keys</option>
-		{#each data.keys as k (k.id)}<option value={k.id}>{k.name}</option>{/each}
+		{#each data.keys as k (k.id)}<option value={k.id}>{keyLabel(k, data.keys)}</option>{/each}
 	</select>
 	{#each [['team', 'All teams', teams], ['user', 'Everyone', owners]] as const as [name, all, list] (name)}
 		{#if list.length}

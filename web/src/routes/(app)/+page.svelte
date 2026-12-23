@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { navigating } from '$app/state';
-	import { count, duration, money, RANGES, type Top } from '#lib/api.ts';
+	import { count, duration, keyLabel, money, RANGES, type Top } from '#lib/api.ts';
 	import Columns from '#lib/components/Columns.svelte';
 	import Copy from '#lib/components/Copy.svelte';
 	import { Activity, ArrowRight, Check, CircleDollarSign, Layers, Timer } from '@lucide/svelte';
@@ -81,7 +81,7 @@
 		</div>
 		<div class="grid gap-4 lg:grid-cols-2">
 			{@render top('Models by cost', stats.models)}
-			{@render top('Keys by cost', stats.keys)}
+			{@render top('Keys by cost', stats.keys.map((k) => ({ ...k, name: keyLabel(k, stats.keys) })))}
 			{#if stats.teams.length}{@render top('Teams by cost', stats.teams)}{/if}
 			{#if stats.people.length}{@render top('People by cost, personal keys', stats.people)}{/if}
 		</div>
@@ -102,13 +102,13 @@
 	</section>
 {/if}
 
-{#snippet top(title: string, rows: Top[])}
+{#snippet top(title: string, rows: (Top & { id?: string })[])}
 	<section class="panel overflow-x-auto">
 		<h2 class="px-4 py-4 text-base font-semibold">{title}</h2>
 		<table class="w-full">
 			<thead><tr><th>Name</th><th class="text-right">Requests</th><th class="text-right">Tokens</th><th class="text-right">Cost</th></tr></thead>
 			<tbody class="tabular-nums">
-				{#each rows as r (r.name)}<tr><td class="break-all">{r.name}</td><td class="text-right">{count(r.requests)}</td><td class="text-right">{count(r.tokens)}</td><td class="text-right">{money(r.cost_nanos)}</td></tr>{/each}
+				{#each rows as r (r.id ?? r.name)}<tr><td class="break-all">{r.name}</td><td class="text-right">{count(r.requests)}</td><td class="text-right">{count(r.tokens)}</td><td class="text-right">{money(r.cost_nanos)}</td></tr>{/each}
 			</tbody>
 		</table>
 	</section>

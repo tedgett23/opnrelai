@@ -8,7 +8,7 @@
 	import LimitsEdit, { fromRows, type LimitRow } from '#lib/components/LimitsEdit.svelte';
 	import LimitUse from '#lib/components/LimitUse.svelte';
 	import Modal from '#lib/components/Modal.svelte';
-		import { Pencil, Plus, Trash2 } from '@lucide/svelte';
+		import { Eye, Pencil, Plus, Trash2 } from '@lucide/svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
 
@@ -16,6 +16,7 @@
 	let models = $state<string[] | null>(null), tools = $state<string[] | null>(null), limits = $state<LimitRow[]>([]);
 	let secret = $state(''), error = $state(''), notice = $state(''), busy = $state(false);
 	let removing = $state<Key | null>(null), editing = $state<Key | null>(null);
+	let again = $state(false), viewing = $state<{ name: string; secret: string } | null>(null);
 
 	const mine = $derived(data.me.org?.member ?? false);
 	const inTeams = $derived(data.teams.filter((t) => data.status.teams && t.id in data.status.teams));
@@ -44,7 +45,9 @@
 		try {
 			// A chosen day counts until it ends, in the person's own time zone.
 			const expires_at = expires ? new Date(`${expires}T23:59:59`).toISOString() : null;
-			secret = (await api<{ secret: string }>('/keys', 'POST', { name, expires_at, personal: kind === 'personal', team_id: team || null, models, tools, limits: fromRows(limits) })).secret;
+			const made = await api<{ key: Key; secret: string }>('/keys', 'POST', { name, expires_at, personal: kind === 'personal', team_id: team || null, models, tools, limits: fromRows(limits) });
+			secret = made.secret;
+			again = made.key.viewable;
 			await invalidateAll();
 		} catch (err) {
 			error = message(err);
@@ -60,6 +63,9 @@
 		}
 		await invalidateAll();
 	}
+	const view = (k: Key) => run(async () => {
+		viewing = { name: k.name, secret: (await api<{ secret: string }>(`/keys/${k.id}/reveal`, 'POST')).secret };
+	});
 	async function remove(k: Key) {
 		removing = null;
 		await run(() => api(`/keys/${k.id}`, 'DELETE'));
@@ -87,6 +93,7 @@
 						<td class="whitespace-nowrap {expired(k) ? 'text-danger' : 'text-muted'}">{k.expires_at ? `${expired(k) ? 'Expired ' : ''}${day(k.expires_at)}` : 'Never'}</td>
 						<td><label class="flex items-center gap-2"><input type="checkbox" checked={k.enabled} onchange={(e) => { const enabled = e.currentTarget.checked; run(() => api(`/keys/${k.id}`, 'PATCH', { enabled })); }} />{k.enabled ? 'On' : 'Off'}</label></td>
 						<td class="text-right whitespace-nowrap">
+							{#if k.viewable}<button class="icon-btn" onclick={() => view(k)} aria-label="View {k.name}" title="View key"><Eye size={16} /></button>{/if}
 							<button class="icon-btn" onclick={() => (editing = k)} aria-label="Edit {k.name}" title="Edit"><Pencil size={16} /></button>
 							<button class="icon-btn" onclick={() => (removing = k)} aria-label="Delete {k.name}" title="Delete"><Trash2 size={16} /></button>
 						</td>
@@ -103,9 +110,9 @@
 {/if}
 
 {#if creating}
-	<Modal title={secret ? 'Copy your key now' : 'Create key'} onclose={() => (creating = false)}>
+	<Modal title={!secret ? 'Create key' : again ? 'Your new key' : 'Copy your key now'} onclose={() => (creating = false)}>
 		{#if secret}
-			<p class="mb-3">It is not shown again. If you lose it, create a new one.</p>
+			<p class="mb-3">{again ? 'You can view it again later from the list of keys.' : 'It is not shown again. If you lose it, create a new one.'}</p>
 			<code class="block rounded-md bg-page p-3 text-xs break-all select-all">{secret}</code>
 			<div class="mt-5 flex justify-end gap-2"><Copy text={secret} label="Copy key" /><button class="btn btn-primary" onclick={() => (creating = false)}>Done</button></div>
 		{:else}
@@ -133,6 +140,12 @@
 	</Modal>
 {/if}
 
+{#if viewing}
+	<Modal title={viewing.name} onclose={() => (viewing = null)}>
+		<code class="block rounded-md bg-page p-3 text-xs break-all select-all">{viewing.secret}</code>
+		<div class="mt-5 flex justify-end gap-2"><Copy text={viewing.secret} label="Copy key" /><button class="btn btn-primary" onclick={() => (viewing = null)}>Done</button></div>
+	</Modal>
+{/if}
 {#if editing}
 	<AccessForm title="Edit {editing.name}" path="/keys/{editing.id}" name={editing.name} access={editing} canLimit={canLimit(editing)} above="Everything its owner may use" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
 {/if}

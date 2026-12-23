@@ -248,6 +248,16 @@ struct Top {
     cost_nanos: i64,
 }
 
+#[derive(Serialize, FromRow)]
+struct TopKey {
+    id: Uuid,
+    /// Tells apart keys with the same name. Null once the key is deleted.
+    key_hint: Option<String>,
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    top: Top,
+}
+
 #[derive(Serialize)]
 pub struct Overview {
     totals: Totals,
@@ -255,7 +265,7 @@ pub struct Overview {
     bucket: &'static str,
     series: Vec<Bucket>,
     models: Vec<Top>,
-    keys: Vec<Top>,
+    keys: Vec<TopKey>,
     /// Empty when nothing was used through a team.
     teams: Vec<Top>,
     people: Vec<Top>,
@@ -315,6 +325,16 @@ pub async fn overview(State(state): State<AppState>, m: Member, Query(q): Query<
              from request_logs where {mine} and {only} and ts >= {start} group by 1 order by cost_nanos desc, requests desc, name limit 8"
         ))
     };
+    // Names can repeat and change, so keys are counted by id and shown under their latest name.
+    let keys = sqlx::AssertSqlSafe(format!(
+        "select l.key_id as id, k.key_hint, coalesce(k.name, l.name) as name, l.requests, l.tokens, l.cost_nanos
+         from (select key_id, (array_agg(key_name order by ts desc))[1] as name, count(*) as requests,
+                coalesce(sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)), 0)::bigint as tokens,
+                coalesce(sum(cost_nanos), 0)::bigint as cost_nanos
+             from request_logs where {mine} and ts >= {start} group by 1
+             order by cost_nanos desc, requests desc, key_id limit 8) l
+         left join virtual_keys k on k.id = l.key_id order by l.cost_nanos desc, l.requests desc, l.key_id"
+    ));
     let tools = sqlx::AssertSqlSafe(format!(
         "select requested_model as name, count(*) as calls, count(*) filter (where status >= 400 or error is not null) as errors,
             percentile_cont(0.5) within group (order by latency_ms) as p50_ms
@@ -337,7 +357,7 @@ pub async fn overview(State(state): State<AppState>, m: Member, Query(q): Query<
         run!(totals, fetch_one),
         run!(series, fetch_all),
         run!(top("coalesce(provider || '/' || model, requested_model)", "true"), fetch_all),
-        run!(top("key_name", "true"), fetch_all),
+        run!(keys, fetch_all),
         run!(
             top("coalesce((select t.name from teams t where t.id = team_id), 'Deleted team')", "team_id is not null"),
             fetch_all

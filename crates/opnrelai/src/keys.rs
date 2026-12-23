@@ -151,14 +151,17 @@ pub struct KeyView {
     models: Option<Vec<String>>,
     tools: Option<Vec<String>>,
     limits: Value,
+    /// Whether the caller can have the full key shown.
+    viewable: bool,
 }
 
 const KEY_SELECT: &str = concat!(
     "select k.id, k.name, k.key_hint, k.enabled, k.expires_at, k.created_at, k.team_id, t.name as team, k.user_id,
         coalesce(nullif(u.name, ''), u.email) as owner, k.models, k.tools, ",
     limits_json!("l.key_id = k.id"),
-    " as limits
-     from virtual_keys k left join teams t on t.id = k.team_id left join users u on u.id = k.user_id
+    " as limits,
+        k.key_enc is not null and o.show_keys and (k.user_id is null or k.user_id = $4) as viewable
+     from virtual_keys k join orgs o on o.id = k.org_id left join teams t on t.id = k.team_id left join users u on u.id = k.user_id
      where k.org_id = $1 and ($2::uuid is null or k.id = $2)
        and ($3 or k.user_id = $4 or k.team_id = any($5))
      order by k.created_at desc, k.id"
@@ -229,9 +232,15 @@ pub async fn create(
     let hint = format!("{}…{}", crypto::VIRTUAL_KEY_PREFIX, &secret[secret.len() - 4..]);
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
+    // The lock makes switching this off wait for us, so it also deletes the copy stored here.
+    let keep: bool = sqlx::query_scalar("select show_keys from orgs where id = $1 for share")
+        .bind(m.org)
+        .fetch_one(&mut *tx)
+        .await?;
     sqlx::query(
-        "insert into virtual_keys (id, org_id, team_id, user_id, name, models, key_hash, key_hint, expires_at, tools)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "insert into virtual_keys
+         (id, org_id, team_id, user_id, name, models, key_hash, key_hint, expires_at, tools, key_enc)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(id)
     .bind(m.org)
@@ -243,14 +252,35 @@ pub async fn create(
     .bind(hint)
     .bind(req.expires_at)
     .bind(req.tools.map(check_models).transpose()?)
+    .bind(keep.then(|| state.vault.seal(secret.as_bytes(), id.as_bytes())))
     .execute(&mut *tx)
     .await?;
     save_limits(&mut tx, m.org, Owner { key: Some(id), ..Default::default() }, &req.limits).await?;
     audit(&mut tx, &m.actor.user, Some(m.org), "key.create", name, json!({ "personal": req.personal })).await?;
     tx.commit().await?;
     saved(&state).await;
-    // The only time the full key leaves the server.
     Ok((StatusCode::CREATED, Json(json!({ "key": find(&state, &m, id).await?, "secret": secret }))))
+}
+
+/// Shows a key again. Personal keys are for their owner only: they can use that person's connected accounts.
+pub async fn reveal(State(state): State<AppState>, m: Member, Path(id): Path<Uuid>) -> Result<Json<Value>> {
+    let key = find(&state, &m, id).await?;
+    if key.user_id.is_some_and(|u| u != m.actor.user.id) {
+        return Err(ApiError::Forbidden("Only its owner can view a personal key"));
+    }
+    let mut tx = state.db.begin().await?;
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+        "select k.key_enc from virtual_keys k join orgs o on o.id = k.org_id
+         where k.id = $1 and o.show_keys and k.key_enc is not null",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let sealed = sealed.ok_or_else(|| ApiError::Invalid("This key cannot be shown again. Create a new one".into()))?;
+    let secret = String::from_utf8(state.vault.unseal(&sealed, id.as_bytes())?).map_err(anyhow::Error::from)?;
+    audit(&mut tx, &m.actor.user, Some(m.org), "key.view", &key.name, json!({})).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "secret": secret })))
 }
 
 #[derive(Deserialize)]
