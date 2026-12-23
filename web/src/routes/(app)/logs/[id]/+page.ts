@@ -1,7 +1,5 @@
-import { api, type LogDetail } from '#lib/api.ts';
+import { redirect } from '@sveltejs/kit';
 import type { PageLoad } from './$types';
 
-export const load: PageLoad = async ({ fetch, parent, params }) => {
-	await parent();
-	return { log: await api<LogDetail>(`/logs/${params.id}`, 'GET', undefined, fetch) };
-};
+/** Links from before logs opened beside the list. */
+export const load: PageLoad = ({ params }) => redirect(307, `/logs?log=${params.id}`);

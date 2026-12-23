@@ -115,6 +115,12 @@ function reply(res: Json): Message[] {
 	return [];
 }
 
+/** Why the model stopped, in the provider's words. */
+export function stopReason(res: Json): string | null {
+	const why = res?.choices?.[0]?.finish_reason ?? res?.stop_reason ?? res?.incomplete_details?.reason;
+	return typeof why === 'string' ? why : null;
+}
+
 const HIDDEN = ['model', 'messages', 'input', 'prompt', 'system', 'instructions', 'tools', 'stream', 'stream_options', 'metadata', 'user'];
 
 export function conversation(req: Json, res: Json): Conversation {

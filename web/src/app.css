@@ -13,6 +13,7 @@
 	--color-warn-soft: var(--warn-soft);
 	--color-tint: var(--tint);
 	--color-mint: var(--mint);
+	--color-sky: var(--sky);
 }
 
 :root {
@@ -28,6 +29,7 @@
 	--on-accent: light-dark(#ffffff, #191338);
 	--tint: light-dark(#ebe9ff, #312c54);
 	--mint: light-dark(#13887c, #59d6c2);
+	--sky: light-dark(#2366b0, #86b9f7);
 	--danger: light-dark(#b42318, #f98a80);
 	--warn: light-dark(#8a4b08, #f5c26b);
 	--warn-soft: light-dark(#fff6e5, #2b2212);
@@ -53,6 +55,8 @@
 	thead, tbody tr:hover { background: color-mix(in srgb, var(--page) 70%, transparent); }
 	.auth { background: radial-gradient(ellipse at 50% 35%, var(--tint), transparent 62%); }
 	.auth .panel { box-shadow: 0 14px 48px #20184b0d; }
+	/* One line for each level of indentation. */
+	.guides { background: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px 2ch); }
 	.btn { @apply inline-flex items-center justify-center gap-2 rounded-lg border border-line bg-panel px-3 py-2 font-medium whitespace-nowrap hover:border-muted disabled:opacity-50; }
 	.btn-primary { @apply border-accent bg-accent text-on-accent hover:border-accent hover:opacity-90; }
 	.btn-danger { @apply text-danger; }

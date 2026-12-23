@@ -2,6 +2,7 @@
 	import { goto, invalidateAll } from '$app/navigation';
 	import { navigating, page } from '$app/state';
 	import { api, count, duration, keyLabel, message, money, RANGES, time, type Log } from '#lib/api.ts';
+	import LogPanel from '#lib/components/LogPanel.svelte';
 	import Status from '#lib/components/Status.svelte';
 	import { CodeXml, RefreshCw, Search, Wrench } from '@lucide/svelte';
 	import type { PageProps } from './$types';
@@ -27,12 +28,37 @@
 		const next = new URLSearchParams(params.toString());
 		if (value) next.set(name, value);
 		else next.delete(name);
+		next.delete('log');
 		goto(`/logs?${next}`, { reset: false, replace: true });
 	}
 	let typing: ReturnType<typeof setTimeout>;
 	function search(value: string) {
 		clearTimeout(typing);
 		typing = setTimeout(() => filter('q', value), 250);
+	}
+	// So does the open log, which makes it a link that can be shared. Shallow, so the list is not loaded again.
+	const opened = $derived((page.shallow?.url ?? page.url).searchParams.get('log'));
+	const place = $derived(logs.findIndex((l) => l.id === opened));
+	function href(id: string | null) {
+		const next = new URLSearchParams(params.toString());
+		if (id) next.set('log', id);
+		else next.delete('log');
+		return `/logs?${next}`;
+	}
+	const show = (id: string | null, replace = true) => goto(href(id), { shallow: true, replace });
+	// Closing undoes the step that opened it, so Back does not open it again.
+	let fromList = false;
+	/** Opens a log from a link. Clicks that ask for a new tab are left to the browser. */
+	function follow(e: MouseEvent, id: string) {
+		if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+		e.preventDefault();
+		fromList = !opened;
+		show(id, false);
+	}
+	function close() {
+		if (!opened) return;
+		if (fromList) history.back();
+		else show(null);
 	}
 	async function more() {
 		busy = true;
@@ -95,8 +121,8 @@
 			<thead><tr><th>Time</th><th>Model or tool</th><th>Key</th><th>Result</th><th class="text-right">Tokens in / out</th><th class="text-right">Cost</th><th class="text-right">Duration</th></tr></thead>
 			<tbody class="tabular-nums [&_td]:py-2">
 				{#each logs as l (l.id)}
-					<tr class="relative hover:bg-page">
-						<td class="whitespace-nowrap"><a href="/logs/{l.id}" class="after:absolute after:inset-0">{time(l.ts)}</a></td>
+					<tr class={['relative hover:bg-page', l.id === opened && 'bg-tint']}>
+						<td class="whitespace-nowrap"><a href={href(l.id)} onclick={(e) => follow(e, l.id)} data-sveltekit-preload-data="false" class="after:absolute after:inset-0">{time(l.ts)}</a></td>
 						<td class="break-all">{#if l.api === 'tools/code'}<CodeXml size={14} class="mr-1.5 inline text-muted" aria-label="Script" />{:else if l.api === 'tools/call'}<Wrench size={14} class="mr-1.5 inline text-muted" aria-label="Tool call" />{/if}{l.requested_model}{#if l.provider && l.requested_model !== `${l.provider}/${l.model}`}<span class="block text-xs text-muted">{l.provider}/{l.model}</span>{/if}{#if l.parent_id}<span class="block text-xs text-muted">From a script</span>{/if}</td>
 						<td>{l.key_name}</td>
 						<td><Status log={l} /></td>
@@ -115,4 +141,12 @@
 		<p class="font-medium">{filtered ? 'No requests match these filters' : 'No requests in this period'}</p>
 		<p class="mt-1 text-muted">{filtered ? 'Try a longer period or fewer filters.' : 'They show up here within a second of finishing.'}</p>
 	</div>
+{/if}
+
+{#if opened}
+	<LogPanel
+		id={opened} {href} {follow} canSettings={data.me.can('settings')} onclose={close}
+		newer={place > 0 ? () => show(logs[place - 1].id) : undefined}
+		older={place >= 0 && place < logs.length - 1 ? () => show(logs[place + 1].id) : undefined}
+	/>
 {/if}
