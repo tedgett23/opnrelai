@@ -48,7 +48,7 @@
 	}
 </script>
 
-<h1 class="mb-6 text-xl font-semibold">Accounts</h1>
+<h1 class="mb-6">Accounts</h1>
 {#if notice}<p class="warning mb-4" role="status">{notice}</p>{/if}
 <div class="panel relative overflow-x-auto">
 	<table class="w-full">

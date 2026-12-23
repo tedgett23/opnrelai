@@ -27,7 +27,7 @@
 	const connect = (s: Connection) => run(s, async () => location.assign((await api<{ url: string }>(`/mcp/connections/${s.id}`, 'POST')).url));
 </script>
 
-<header class="mb-6"><h1 class="text-xl font-semibold">MCP tools</h1></header>
+<header class="mb-6"><h1>MCP tools</h1></header>
 
 {#if notice || failed}<p class="warning mb-4 break-words" role="status">{notice || failed}</p>
 {:else if connected}<p class="panel mb-4 p-3" role="status">Your {connected} account is connected.</p>{/if}

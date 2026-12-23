@@ -1,11 +1,11 @@
 <script lang="ts">
 	// One measure over time. The hover readout is also reachable by keyboard and as a table.
 	type Point = { label: string; value: number };
-	let { title, points, format }: { title: string; points: Point[]; format: (n: number) => string } = $props();
+	let { title, points, format, color = "var(--accent)" }: { title: string; color?: string; points: Point[]; format: (n: number) => string } = $props();
 
 	let width = $state(400);
 	let active = $state<number | null>(null);
-	const H = 150, TOP = 8, LEFT = 52, BOTTOM = 22;
+	const H = 168, TOP = 8, LEFT = 52, BOTTOM = 22;
 
 	/** The smallest 1, 2 or 5 times a power of ten that covers the data in two steps. */
 	const top = $derived.by(() => {
@@ -15,7 +15,7 @@
 		return 2 * unit * [1, 2, 5, 10].find((m) => 2 * m * unit >= max * 0.999)!;
 	});
 	const band = $derived((width - LEFT) / points.length);
-	const bar = $derived(Math.max(1, Math.min(24, band - 2)));
+	const bar = $derived(Math.max(1, Math.min(24, band * 0.72)));
 	const y = (v: number) => TOP + (H - TOP - BOTTOM) * (1 - (top ? v / top : 0));
 	const every = $derived(Math.ceil(points.length / Math.max(2, Math.floor((width - LEFT) / 80))));
 
@@ -33,16 +33,16 @@
 </script>
 
 <section class="panel min-w-0 p-4">
-	<h2 class="font-medium">{title}</h2>
+	<h2 class="text-base font-semibold">{title}</h2>
 	<div class="relative mt-3" bind:clientWidth={width}>
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-		<svg {width} height={H} role="img" aria-label="{title}. Use the arrow keys to read each value." tabindex="0" class="block" onkeydown={key} onblur={() => (active = null)} onpointerleave={() => (active = null)}>
+		<svg {width} height={H} role="img" aria-label="{title}. Use the arrow keys to read each value." tabindex="0" class="block max-w-full" onkeydown={key} onblur={() => (active = null)} onpointerleave={() => (active = null)}>
 			{#each top ? [0, top / 2, top] : [0] as t (t)}
-				<line x1={LEFT} x2={width} y1={y(t)} y2={y(t)} stroke="var(--line)" />
+				<line x1={LEFT} x2={width} y1={y(t)} y2={y(t)} stroke="var(--line)" stroke-dasharray="4 4" />
 				<text x={LEFT - 8} y={y(t) + 4} text-anchor="end" class="fill-muted text-[11px] tabular-nums">{format(t)}</text>
 			{/each}
 			{#each points as p, i (i)}
-				{#if p.value > 0}<path d={shape(i, p.value)} fill="var(--accent)" opacity={active === null || active === i ? 1 : 0.45} />{/if}
+				{#if p.value > 0}<path d={shape(i, p.value)} fill={color} opacity={active === null || active === i ? 1 : 0.45} />{/if}
 				{#if i % every === 0}<text x={LEFT + band * (i + 0.5)} y={H - 6} text-anchor="middle" class="fill-muted text-[11px]">{p.label}</text>{/if}
 				<rect x={LEFT + band * i} y="0" width={band} height={H - BOTTOM} fill="transparent" role="presentation" onpointerenter={() => (active = i)} />
 			{/each}

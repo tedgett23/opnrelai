@@ -67,7 +67,7 @@
 </script>
 
 <header class="mb-6 flex items-center justify-between gap-4">
-	<h1 class="text-xl font-semibold">Virtual keys</h1>
+	<h1>Virtual keys</h1>
 	{#if owners.length}<button class="btn btn-primary" onclick={open}><Plus size={16} />Create key</button>{/if}
 </header>
 

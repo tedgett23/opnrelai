@@ -51,7 +51,7 @@
 </script>
 
 <header class="mb-6 flex items-center justify-between gap-4">
-	<h1 class="text-xl font-semibold">Teams</h1>
+	<h1>Teams</h1>
 	{#if data.me.can('people')}<button class="btn btn-primary" onclick={() => { name = error = ''; creating = true; }}><Plus size={16} />Add team</button>{/if}
 </header>
 {#if notice}<p class="warning mb-4" role="status">{notice}</p>{/if}

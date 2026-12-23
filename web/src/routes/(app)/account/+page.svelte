@@ -20,7 +20,7 @@
 	}
 </script>
 
-<h1 class="mb-6 text-xl font-semibold">Account</h1>
+<h1 class="mb-6">Account</h1>
 <section class="panel max-w-md p-6">
 	<h2 class="mb-4 font-semibold">Change password</h2>
 	<form onsubmit={submit} class="space-y-4">

@@ -46,7 +46,7 @@
 	}
 </script>
 
-<h1 class="mb-6 text-xl font-semibold">Settings{#if (data.status.orgs?.length ?? 0) > 1}<span class="ml-2 font-normal text-muted">{data.me.org?.name}</span>{/if}</h1>
+<h1 class="mb-6">Settings{#if (data.status.orgs?.length ?? 0) > 1}<span class="ml-2 font-normal text-muted">{data.me.org?.name}</span>{/if}</h1>
 <section class="panel max-w-2xl divide-y divide-line">
 	<h2 class="p-4 font-semibold">Request logs</h2>
 	{#each SWITCHES as s (s.key)}

@@ -51,7 +51,7 @@
 	}
 </script>
 
-<h1 class="mb-6 text-xl font-semibold">Audit log</h1>
+<h1 class="mb-6">Audit log</h1>
 <label class="relative mb-4 block max-w-md">
 	<span class="sr-only">Search the audit log</span>
 	<Search size={14} class="absolute top-1/2 left-3 -translate-y-1/2 text-muted" />

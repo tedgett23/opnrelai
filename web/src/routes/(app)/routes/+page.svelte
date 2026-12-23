@@ -38,7 +38,7 @@
 </script>
 
 <header class="mb-6 flex items-center justify-between gap-4">
-	<h1 class="text-xl font-semibold">Routes</h1>
+	<h1>Routes</h1>
 	{#if data.providers.length}<button class="btn btn-primary" onclick={() => edit(null)}><Plus size={16} />Add route</button>{/if}
 </header>
 

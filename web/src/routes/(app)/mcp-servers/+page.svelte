@@ -43,7 +43,7 @@
 </script>
 
 <header class="mb-6 flex items-center justify-between gap-4">
-	<h1 class="text-xl font-semibold">MCP servers</h1>
+	<h1>MCP servers</h1>
 	<button class="btn btn-primary" onclick={() => edit(null)}><Plus size={16} />Add server</button>
 </header>
 

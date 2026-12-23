@@ -14,14 +14,18 @@
 }
 
 :root {
+	--tint: light-dark(#ebe9ff, #312c54);
+	--mint: light-dark(#13887c, #59d6c2);
+	--font-sans: system-ui, sans-serif;
+	accent-color: var(--accent);
 	color-scheme: light dark;
-	--page: light-dark(#f7f8f8, #101414);
-	--panel: light-dark(#ffffff, #171c1c);
-	--line: light-dark(#e1e5e5, #2a3131);
-	--ink: light-dark(#152020, #e8eded);
-	--muted: light-dark(#5b6868, #95a3a3);
-	--accent: light-dark(#0f766e, #2dd4bf);
-	--on-accent: light-dark(#ffffff, #06201d);
+	--page: light-dark(#f6f7fb, #111218);
+	--panel: light-dark(#ffffff, #1a1b24);
+	--line: light-dark(#e3e5ed, #30323e);
+	--ink: light-dark(#202237, #f1f2fa);
+	--muted: light-dark(#62677d, #a6aabe);
+	--accent: light-dark(#5848d8, #aba1ff);
+	--on-accent: light-dark(#ffffff, #191338);
 	--danger: light-dark(#b42318, #f98a80);
 	--warn: light-dark(#8a4b08, #f5c26b);
 	--warn-soft: light-dark(#fff6e5, #2b2212);
@@ -34,15 +38,22 @@
 }
 
 @layer components {
-	.btn { @apply inline-flex items-center justify-center gap-2 rounded-md border border-line bg-panel px-3 py-1.5 font-medium whitespace-nowrap hover:border-muted disabled:opacity-50; }
+	h1 { font-size: 1.65rem; line-height: 1.25; letter-spacing: -.04em; font-weight: 650; }
+	h2 { letter-spacing: -.02em; }
+	.panel, .btn, .field { box-shadow: 0 2px 4px #16173806, 0 1px 1px #16173804; }
+	.btn, .icon-btn, nav a { transition: background-color .15s, color .15s, border-color .15s; }
+	thead, tbody tr:hover { background: color-mix(in srgb, var(--page) 70%, transparent); }
+	.auth { background: radial-gradient(ellipse at 50% 35%, var(--tint), transparent 62%); }
+	.auth .panel { box-shadow: 0 14px 48px #20184b0d; }
+	.btn { @apply inline-flex items-center justify-center gap-2 rounded-lg border border-line bg-panel px-3 py-2 font-medium whitespace-nowrap hover:border-muted disabled:opacity-50; }
 	.btn-primary { @apply border-accent bg-accent text-on-accent hover:border-accent hover:opacity-90; }
 	.btn-danger { @apply text-danger; }
-	.icon-btn { @apply rounded-md p-1.5 text-muted hover:bg-page hover:text-ink disabled:opacity-50; }
-	.field { @apply w-full rounded-md border border-line bg-panel px-3 py-2 placeholder:text-muted; }
-	.label { @apply mb-1 block font-medium; }
+	.icon-btn { @apply rounded-lg p-1.5 text-muted hover:bg-page hover:text-ink disabled:opacity-50; }
+	.field { @apply w-full rounded-lg border border-line bg-panel px-3 py-2 placeholder:text-muted; }
+	.label { @apply mb-1.5 block font-medium; }
 	.hint { @apply mt-1 text-xs text-muted; }
-	.panel { @apply rounded-lg border border-line bg-panel; }
-	.warning { @apply rounded-md border border-warn/30 bg-warn-soft px-3 py-2 text-warn; }
+	.panel { @apply rounded-2xl border border-line bg-panel; }
+	.warning { @apply rounded-lg border border-warn/30 bg-warn-soft px-3 py-2 text-warn; }
 	th { @apply px-4 py-2.5 text-left text-xs font-medium text-muted; }
-	td { @apply border-t border-line px-4 py-3 align-middle; }
+	td { @apply border-t border-line px-4 py-3.5 align-middle; }
 }
