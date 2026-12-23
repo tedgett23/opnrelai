@@ -22,6 +22,8 @@ pub enum Api {
     Chat,
     Completions,
     Responses,
+    /// OpenAI's way to shorten a conversation, which Codex uses.
+    Compact,
     Embeddings,
     Messages,
     CountTokens,
@@ -37,6 +39,7 @@ impl Api {
             Self::Chat => "/chat/completions",
             Self::Completions => "/completions",
             Self::Responses => "/responses",
+            Self::Compact => "/responses/compact",
             Self::Embeddings => "/embeddings",
             Self::Messages => "/messages",
             Self::CountTokens => "/messages/count_tokens",

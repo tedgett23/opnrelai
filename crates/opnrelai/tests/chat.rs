@@ -343,3 +343,56 @@ async fn files_are_sent_and_kept() {
     assert_eq!(ask(&n, json!({ "chat": id, "files": vec![note; 11] })).await.status(), 400);
     db.drop().await;
 }
+
+#[tokio::test]
+async fn long_chats_are_compacted() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let model = Model::default();
+    n.add_provider(&model.start().await, json!({})).await;
+    let kinds = |said: &[Value]| -> Vec<String> {
+        said.iter().map(|e| e["message"]["role"].as_str().or(e["type"].as_str()).unwrap().to_owned()).collect()
+    };
+    let text = |m: &Value| m["content"].as_str().unwrap().to_owned();
+
+    // The model can read 1000 tokens. This takes 850 of them.
+    let tx = model.script();
+    tx.send(piece(json!({ "content": "y".repeat(400) }))).unwrap();
+    tx.send(END.replace(":100,", ":800,").replace(":10}", ":50}")).unwrap();
+    drop(tx);
+    let said = events(ask(&n, json!({ "text": "x".repeat(2000) })).await).await;
+    let id = said[0]["id"].as_str().unwrap().to_owned();
+    // A model that calls a tool instead of writing is asked again, with plain text.
+    model.says(calls(&[("a", "nothing")]));
+    model.says(json!({ "content": "They like x" }));
+    model.says(json!({ "content": "Sure" }));
+    let said = events(ask(&n, json!({ "chat": id, "text": format!("Go on {}", "z".repeat(1000)) })).await).await;
+    assert_eq!(kinds(&said), ["user", "compacting", "summary", "text", "assistant", "done"]);
+    let summary = &said[2]["message"];
+    assert_eq!((&summary["upto"], &summary["cost_nanos"]), (&json!(2), &json!(240_000)), "both tries are paid for");
+    {
+        let seen = model.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(text(&seen[1]["messages"][3]).starts_with("Write a summary"));
+        assert!(text(&seen[2]["messages"][0]).starts_with("User:\nxxx"));
+        let after = seen[3]["messages"].as_array().unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(text(&after[1]).contains("They like x\n\nGo on zzz"));
+    }
+    let (_, chat) = n.api("GET", &format!("/chats/{id}"), Value::Null).await;
+    assert_eq!((chat["messages"].as_array().unwrap().len(), &chat["cost_nanos"]), (5, &json!(1_260_000)));
+
+    // By hand, everything so far goes. A failure changes nothing.
+    model.says(json!({ "content": "" }));
+    model.says(json!({ "content": "" }));
+    let said = events(ask(&n, json!({ "chat": id, "compact": true })).await).await;
+    assert_eq!(kinds(&said), ["compacting", "error", "done"]);
+    model.says(json!({ "content": "All of it" }));
+    let said = events(ask(&n, json!({ "chat": id, "compact": true })).await).await;
+    assert_eq!((&said[1]["message"]["content"], &said[1]["message"]["upto"]), (&json!("All of it"), &json!(5)));
+    assert!(text(&model.last()["messages"][1]).contains("They like x"), "the last summary is part of it");
+    let said = events(ask(&n, json!({ "chat": id, "compact": true })).await).await;
+    assert_eq!(kinds(&said), ["error", "done"]);
+    db.drop().await;
+}

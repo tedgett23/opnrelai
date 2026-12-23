@@ -43,7 +43,7 @@
 	});
 
 	const KINDS: Record<string, string> = {
-		'/chat/completions': 'Chat', '/completions': 'Completion', '/responses': 'Responses', '/embeddings': 'Embeddings', '/messages': 'Messages',
+		'/chat/completions': 'Chat', '/completions': 'Completion', '/responses': 'Responses', '/responses/compact': 'Compaction', '/embeddings': 'Embeddings', '/messages': 'Messages',
 		'/messages/count_tokens': 'Token count', 'tools/call': 'MCP tool', 'tools/code': 'MCP script'
 	};
 	const request = $derived(parse(log?.request ?? null));

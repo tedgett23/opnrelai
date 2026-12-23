@@ -48,7 +48,9 @@ pub fn router() -> Router<AppState> {
         })
     }
     let mut router = Router::new();
-    for api in [Api::Chat, Api::Completions, Api::Responses, Api::Embeddings, Api::Messages, Api::CountTokens] {
+    for api in
+        [Api::Chat, Api::Completions, Api::Responses, Api::Compact, Api::Embeddings, Api::Messages, Api::CountTokens]
+    {
         router = router.route(api.path(), endpoint(api));
     }
     router

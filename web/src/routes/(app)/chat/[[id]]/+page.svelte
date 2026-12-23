@@ -5,8 +5,9 @@
 	import { api, chatReply, count, message, money, type Chat, type ChatFile, type ChatMessage, type ChatOptions } from '#lib/api.ts';
 	import { MAX_FILES, readFile } from '#lib/files.ts';
 	import Copy from '#lib/components/Copy.svelte';
+	import Modal from '#lib/components/Modal.svelte';
 	import Markdown from '#lib/components/Markdown.svelte';
-	import { ArrowDown, ArrowUp, Clock, Ghost, LoaderCircle, Paperclip, Pencil, RefreshCw, Square, X } from '@lucide/svelte';
+	import { ArrowDown, ArrowUp, Clock, FoldVertical, Ghost, LoaderCircle, Paperclip, Pencil, RefreshCw, Square, X } from '@lucide/svelte';
 	import Call from './Call.svelte';
 	import Files from './Files.svelte';
 	import History from './History.svelte';
@@ -32,11 +33,11 @@
 	let model = $state(''), servers = $state<string[]>([]), allowed = $state<string[]>([]);
 	let temporary = $state(false), busy = $state(false), notice = $state('');
 	/** The reply so far. */
-	let live = $state({ text: '', thinking: '', calling: false });
+	let live = $state({ text: '', thinking: '', calling: false, compacting: false });
 	let draft = $state(''), editing = $state<number | null>(null), answers = $state<Record<string, boolean>>({});
 	/** Large, and never changed in place. */
 	let files = $state.raw<ChatFile[]>([]), reading = $state(0), dragging = $state(false);
-	let showHistory = $state(false), choosing = $state(false);
+	let showHistory = $state(false), choosing = $state(false), showContext = $state(false);
 	let history: History;
 	let box: HTMLTextAreaElement, scroller: HTMLElement, chooser: HTMLInputElement;
 
@@ -83,7 +84,7 @@
 		cost = null;
 		busy = temporary = showHistory = false;
 		notice = '';
-		live = { text: '', thinking: '', calling: false };
+		live = { text: '', thinking: '', calling: false, compacting: false };
 		editing = null;
 		answers = {};
 		allowed = [];
@@ -129,11 +130,11 @@
 	}
 
 	// ---- Asking ----
-	async function ask(what: { text?: string; files?: ChatFile[]; keep?: number; answers?: Record<string, boolean> }) {
+	async function ask(what: { text?: string; files?: ChatFile[]; keep?: number; answers?: Record<string, boolean>; compact?: boolean }) {
 		if (busy || !model) return;
 		busy = true;
 		notice = '';
-		live = { text: '', thinking: '', calling: false };
+		live = { text: '', thinking: '', calling: false, compacting: false };
 		const mine = (abort = new AbortController());
 		const before = $state.snapshot(messages);
 		const today = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
@@ -168,6 +169,7 @@
 				if (e.type === 'text') text += e.text;
 				else if (e.type === 'thinking') thinking += e.text;
 				else if (e.type === 'calling') live.calling = true;
+				else if (e.type === 'compacting') live.compacting = true;
 				else if (e.type === 'error') notice = e.message;
 				else if (e.type === 'done') over = true;
 				else if (e.type === 'chat') {
@@ -180,7 +182,7 @@
 					text = thinking = '';
 					messages.push(e.message);
 					if (e.message.cost_nanos != null) cost = (cost ?? 0) + e.message.cost_nanos;
-					live = { text: '', thinking: '', calling: false };
+					live = { text: '', thinking: '', calling: false, compacting: false };
 				}
 				if (text || thinking) drawing ??= setTimeout(draw, 40);
 			}
@@ -241,7 +243,7 @@
 		}
 		leave();
 		if (live.text) messages.push({ role: 'assistant', content: live.text, model, stopped: true });
-		live = { text: '', thinking: '', calling: false };
+		live = { text: '', thinking: '', calling: false, compacting: false };
 		busy = false;
 	}
 	function answer(call: { id: string; name: string }, yes: boolean, always: boolean) {
@@ -287,14 +289,17 @@
 				if (m.cost_nanos != null) turn.cost = (turn.cost ?? 0) + m.cost_nanos;
 				turn.tokens += m.output_tokens ?? 0;
 				turn.ms += m.ms ?? 0;
+			} else if (m.role === 'summary' && turn.start === i) {
+				// Trying again does not need a new summary.
+				turn.start = i + 1;
 			}
 		});
 		close();
 		return out;
 	});
 	const used = $derived.by(() => {
-		const m = messages.findLast((m) => m.input_tokens);
-		return m ? m.input_tokens! + (m.output_tokens ?? 0) : 0;
+		const m = messages.findLast((m) => m.input_tokens || m.role === 'summary');
+		return m?.role === 'summary' ? (m.size ?? 0) : m ? m.input_tokens! + (m.output_tokens ?? 0) : 0;
 	});
 	const full = $derived(known?.context ? Math.min(100, (100 * used) / known.context) : null);
 	const percent = $derived(full === null ? '' : full > 0 && full < 1 ? '<1%' : `${Math.round(full)}%`);
@@ -332,11 +337,11 @@
 			{#if options}<ModelPicker models={options.models} {recent} bind:open={choosing} value={model} onpick={(m) => ((model = m), box.focus())} />{/if}
 			<div class="ml-auto flex shrink-0 items-center gap-1">
 				{#if used}
-					<span class={['flex items-center gap-1.5 px-1.5 text-xs', full !== null && full >= 80 ? 'text-warn' : 'text-muted']} title={contextHint} aria-label={contextHint} role="img">
+					<button class={['flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs hover:bg-page', full !== null && full >= 80 ? 'text-warn' : 'text-muted']} title={contextHint} aria-label={contextHint} onclick={() => (showContext = true)}>
 						{#if full !== null}
 							<svg viewBox="0 0 20 20" class="size-4 -rotate-90"><circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--line)" stroke-width="3" /><circle cx="10" cy="10" r="7.5" fill="none" stroke={full >= 80 ? 'var(--warn)' : 'var(--accent)'} stroke-width="3" pathLength="100" stroke-dasharray="{full} 100" /></svg>{percent}
 						{:else}{count(used)} tokens{/if}
-					</span>
+					</button>
 				{/if}
 				{#if cost !== null}<span class="px-1.5 text-xs text-muted tabular-nums" title="What this chat has cost, with replies that were replaced">{money(cost)}</span>{/if}
 				<button class={['flex items-center gap-1.5 rounded-lg px-2.5 py-1.5', temporary ? 'bg-tint font-medium text-accent' : 'text-muted hover:bg-page hover:text-ink']} aria-pressed={temporary} title={temporary ? 'Leave the temporary chat' : 'Start a chat that is not saved'} onclick={() => start(!temporary)}><Ghost size={16} /><span class="hidden sm:inline">Temporary</span></button>
@@ -366,6 +371,11 @@
 								{#if m.content}<p class={['max-w-[85%] rounded-2xl bg-tint px-4 py-2.5 wrap-anywhere whitespace-pre-wrap', editing === i && 'outline-2 outline-accent']}>{m.content}</p>{/if}
 								<div class="mt-1 flex opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100">{#if m.content}<Copy text={m.content} small />{/if}{#if !busy}<button class="icon-btn" aria-label="Edit message" title="Edit" onclick={() => edit(i)}><Pencil size={14} /></button>{/if}</div>
 							</div>
+						{:else if m.role === 'summary'}
+							<details class="my-6 text-sm">
+								<summary class="flex cursor-pointer list-none items-center gap-3 text-xs text-muted before:h-px before:flex-1 before:bg-line after:h-px after:flex-1 after:bg-line hover:text-ink [&::-webkit-details-marker]:hidden"><span class="flex items-center gap-1.5"><FoldVertical size={13} />Older messages were summarized</span></summary>
+								<div class="panel mt-3 px-4 py-3 wrap-anywhere"><p class="mb-2 text-xs text-muted">The model now gets this in place of them.</p><Markdown text={m.content} /></div>
+							</details>
 						{:else if m.role === 'assistant'}
 							<div class="mt-2 wrap-anywhere">
 								{#if m.thinking}<details class="mb-2 text-muted"><summary class="cursor-pointer text-sm">Thinking</summary><p class="mt-1 border-l-2 border-line pl-3 text-sm whitespace-pre-wrap">{m.thinking}</p></details>{/if}
@@ -390,7 +400,7 @@
 						<div class="mt-2 wrap-anywhere" aria-busy="true">
 							{#if live.thinking && !live.text}<p class="mb-2 max-h-24 overflow-hidden border-l-2 border-line pl-3 text-sm whitespace-pre-wrap text-muted">{live.thinking.slice(-400)}</p>{/if}
 							{#if live.text}<Markdown text={live.text} />{/if}
-							{#if !live.text || live.calling}<p class="mt-2 flex items-center gap-2 text-sm text-muted" role="status"><LoaderCircle size={14} class="animate-spin" />{live.calling ? 'Using tools' : live.thinking ? 'Thinking' : 'Working'}</p>{/if}
+							{#if !live.text || live.calling}<p class="mt-2 flex items-center gap-2 text-sm text-muted" role="status"><LoaderCircle size={14} class="animate-spin" />{live.compacting ? 'Summarizing older messages' : live.calling ? 'Using tools' : live.thinking ? 'Thinking' : 'Working'}</p>{/if}
 						</div>
 					{/if}
 				</div>
@@ -400,7 +410,7 @@
 
 		<div class="mx-auto w-full max-w-3xl px-3 pb-3 md:px-4 md:pb-5">
 			{#if notice}<p class="warning mb-2" role="alert">{notice}</p>{/if}
-			{#if full !== null && full >= 80}<p class="mb-2 px-1 text-xs text-warn">This chat takes up {percent} of what the model can read. Start a new one soon.</p>{/if}
+			{#if full !== null && full >= 80}<p class="mb-2 px-1 text-xs text-warn">This chat takes up {percent} of what the model can read. Older messages are summarized when you go on.</p>{/if}
 			<form class="panel focus-within:border-accent" onsubmit={(e) => (e.preventDefault(), send())}>
 				{#if editing !== null}<p class="flex items-center justify-between border-b border-line px-4 py-1.5 text-xs text-muted">Sending this replaces what came after it<button type="button" class="icon-btn" aria-label="Cancel editing" onclick={() => ((editing = null), (draft = ''), (files = []))}><X size={14} /></button></p>{/if}
 				{#if files.length || reading}
@@ -419,6 +429,17 @@
 			</form>
 		</div>
 	</section>
+
+	{#if showContext}
+		<Modal title="Context" onclose={() => (showContext = false)}>
+			<p>{contextHint}.</p>
+			<p class="mt-2 text-muted">Compacting has the model write a summary, which it then gets in place of older messages. It costs one request, and some details are lost. You can still read everything here.{#if known?.context}{' '}It happens by itself at 80%.{/if}</p>
+			<div class="mt-5 flex justify-end gap-2">
+				<button class="btn" onclick={() => (showContext = false)}>Close</button>
+				<button class="btn btn-primary" disabled={busy || waiting.length > 0 || messages.at(-1)?.role === 'summary'} onclick={() => ((showContext = false), ask({ compact: true }))}>Compact now</button>
+			</div>
+		</Modal>
+	{/if}
 
 	{#if showHistory}<button class="absolute inset-0 z-20 bg-black/30 lg:hidden" aria-label="Close chat history" onclick={() => (showHistory = false)}></button>{/if}
 	<aside class={['w-72 shrink-0 border-l border-line bg-page', showHistory ? 'absolute inset-y-0 right-0 z-30 shadow-xl lg:static lg:shadow-none' : 'hidden lg:block']} aria-label="Chat history">

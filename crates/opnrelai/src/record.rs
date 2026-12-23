@@ -52,7 +52,7 @@ pub fn rebuild(api: Api, raw: &[u8]) -> Option<Value> {
     splitter.finish(|e| events.extend(sse::json(e)));
     match api {
         Api::Messages | Api::CountTokens => rebuild_messages(events),
-        Api::Responses => rebuild_responses(events),
+        Api::Responses | Api::Compact => rebuild_responses(events),
         Api::Chat | Api::Completions | Api::Embeddings => rebuild_chat(events),
         Api::Tool | Api::Script => None,
     }

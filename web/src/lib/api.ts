@@ -184,8 +184,11 @@ export type ToolCall = { id: string; name: string; arguments: string; title?: st
 /** `data` is the text itself, or a data URL. */
 export type ChatFile = { name: string; kind: 'image' | 'pdf' | 'text'; data: string };
 export type ChatMessage = {
-	role: 'user' | 'assistant' | 'tool';
+	/** A summary takes the place of older messages for the model. */
+	role: 'user' | 'assistant' | 'tool' | 'summary';
 	content: string;
+	/** Of a summary: about how many tokens the chat takes with it. */
+	size?: number;
 	/** Attached by the person. */
 	files?: ChatFile[];
 	/** Of a tool's result: the call it belongs to. */
@@ -209,7 +212,7 @@ export type ChatEvent =
 	| { type: 'chat'; id: string; title: string }
 	| { type: 'message'; message: ChatMessage }
 	| { type: 'text' | 'thinking'; text: string }
-	| { type: 'calling' }
+	| { type: 'calling' | 'compacting' }
 	| { type: 'error'; message: string }
 	| { type: 'done' };
 export type Top = { name: string; requests: number; tokens: number; cost_nanos: number };

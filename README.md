@@ -24,7 +24,7 @@ If container networking is unavailable, as in some LXC containers, build with `p
 
 ## Using it
 
-- **Endpoints:** `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`.
+- **Endpoints:** `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/responses/compact`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`.
 - **Model names:** `provider/model` picks a provider and accepts any model. A bare model name goes to the oldest provider that lists it.
 - **Requests pass through unchanged** when the provider speaks the client's API, apart from the model name and a request for token counts on streamed chats. New provider features then work without an update here.
 - **Mixing APIs:** chat completions and Anthropic messages are translated into each other, so an OpenAI client can use Claude and an Anthropic client can use other models. Features with no equivalent on the other side are dropped or refused. The Responses API is not translated.
@@ -56,6 +56,7 @@ Everyone in an organization can chat at `/chat`, without a key, with the models 
 - **Attachments** are added with the paperclip, by pasting, or by dropping them in the chat: pictures, PDFs, and any kind of text file. Text works with every model. Pictures need a model that can see, and PDFs one whose provider takes them, such as OpenAI, Anthropic or OpenRouter. Pictures are made smaller first, which also removes hidden details such as where they were taken.
 - **History** is private: nobody else can open it in OpnRelAI, administrators included. It is stored unencrypted in Postgres until it is deleted.
 - **Temporary chats** are not stored. If saving content is on, their messages are still in the request logs, like those of any other request.
+- **Long chats** are compacted at 80% of what the model can read, or when you choose to by clicking the context: the model summarizes the older messages, and gets the summary in place of them from then on. You can still read them. It costs one request, and works with any model.
 - **Context** is shown as a share when the provider or LiteLLM's list says how much a model can read, and as a number of tokens otherwise.
 
 ### Logs and costs

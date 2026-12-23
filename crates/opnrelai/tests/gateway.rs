@@ -375,6 +375,10 @@ async fn knows_how_providers_differ() {
         let got = ask(model, json!({})).await;
         assert_eq!((&got["path"], &got["key"]), (&json!(path), &json!("Bearer k")));
     }
+    // Codex shortens its conversations here.
+    let compact = json!({ "model": "mistral/x", "input": [] });
+    let (status, body) = n.post("/responses/compact", &[("authorization", &auth)], compact).await;
+    assert_eq!((status.as_u16(), body.contains("/v1/responses/compact")), (200, true), "{body}");
     let got = ask("mistral/x", json!({ "stream_options": {}, "max_completion_tokens": 5 })).await;
     assert_eq!((&got["body"]["max_tokens"], &got["body"]["stream_options"]), (&json!(5), &Value::Null));
     let call = json!({ "id": "a", "type": "function", "function": { "name": "f", "arguments": "{}" } });
