@@ -89,6 +89,8 @@ export type Log = {
 	cost_nanos: number | null;
 	attempts: { provider: string; model: string; status: number | null; error: string | null; ms: number }[];
 	has_content: boolean;
+	/** The start of what was asked. Only in lists. */
+	preview: string | null;
 };
 export type LogDetail = Log & {
 	headers: string | null;
@@ -244,6 +246,9 @@ export function share(weight: number, total: number) {
 export const duration = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`);
 
 export const time = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+
+/** For lists that only go back a month. */
+export const shortTime = (iso: string) => new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
 /** An amount in the unit of its limit. */
 export const amount = (metric: Limit['metric'], n: number) => (metric === 'cost' ? money(n) : `${count(n)} ${metric.replace('_', ' ')}`);

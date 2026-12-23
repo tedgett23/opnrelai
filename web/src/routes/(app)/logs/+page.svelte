@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto, invalidateAll } from '$app/navigation';
 	import { navigating, page } from '$app/state';
-	import { api, count, duration, keyLabel, message, money, RANGES, time, type Log } from '#lib/api.ts';
+	import { api, count, duration, keyLabel, message, money, RANGES, shortTime, type Log } from '#lib/api.ts';
 	import LogPanel from '#lib/components/LogPanel.svelte';
 	import Status from '#lib/components/Status.svelte';
 	import { CodeXml, RefreshCw, Search, Wrench } from '@lucide/svelte';
@@ -14,6 +14,7 @@
 		return pages;
 	});
 	const logs = $derived([...data.page.logs, ...extra.logs]);
+	const previews = $derived(logs.some((l) => l.preview));
 	let busy = $state(false), error = $state('');
 
 	const unique = (list: (string | null)[][]) => [...new Map(list.filter(([id]) => id) as [string, string][])];
@@ -117,14 +118,15 @@
 
 {#if logs.length}
 	<div class={['panel overflow-x-auto transition-opacity', navigating.to?.url.pathname === '/logs' && 'opacity-50']}>
-		<table class="w-full">
-			<thead><tr><th>Time</th><th>Model or tool</th><th>Key</th><th>Result</th><th class="text-right">Tokens in / out</th><th class="text-right">Cost</th><th class="text-right">Duration</th></tr></thead>
+		<table class="w-full [&_td]:px-3 [&_th]:px-3 [&_th]:whitespace-nowrap">
+			<thead><tr><th>Time</th><th>Model or tool</th>{#if previews}<th>Message</th>{/if}<th>Key</th><th>Result</th><th class="text-right">Tokens in / out</th><th class="text-right">Cost</th><th class="text-right">Duration</th></tr></thead>
 			<tbody class="tabular-nums [&_td]:py-2">
 				{#each logs as l (l.id)}
 					<tr class={['relative hover:bg-page', l.id === opened && 'bg-tint']}>
-						<td class="whitespace-nowrap"><a href={href(l.id)} onclick={(e) => follow(e, l.id)} data-sveltekit-preload-data="false" class="after:absolute after:inset-0">{time(l.ts)}</a></td>
-						<td class="break-all">{#if l.api === 'tools/code'}<CodeXml size={14} class="mr-1.5 inline text-muted" aria-label="Script" />{:else if l.api === 'tools/call'}<Wrench size={14} class="mr-1.5 inline text-muted" aria-label="Tool call" />{/if}{l.requested_model}{#if l.provider && l.requested_model !== `${l.provider}/${l.model}`}<span class="block text-xs text-muted">{l.provider}/{l.model}</span>{/if}{#if l.parent_id}<span class="block text-xs text-muted">From a script</span>{/if}</td>
-						<td>{l.key_name}</td>
+						<td class="whitespace-nowrap"><a href={href(l.id)} onclick={(e) => follow(e, l.id)} data-sveltekit-preload-data="false" class="after:absolute after:inset-0">{shortTime(l.ts)}</a></td>
+						<td class="min-w-52 wrap-anywhere">{#if l.api === 'tools/code'}<CodeXml size={14} class="mr-1.5 inline text-muted" aria-label="Script" />{:else if l.api === 'tools/call'}<Wrench size={14} class="mr-1.5 inline text-muted" aria-label="Tool call" />{/if}{l.requested_model}{#if l.provider && l.requested_model !== `${l.provider}/${l.model}`}<span class="block text-xs text-muted">{l.provider}/{l.model}</span>{/if}{#if l.parent_id}<span class="block text-xs text-muted">From a script</span>{/if}</td>
+						{#if previews}<td><div class="w-44 truncate text-muted 2xl:w-[28rem]">{l.preview ?? ''}</div></td>{/if}
+						<td><div class="max-w-36 truncate">{l.key_name}</div></td>
 						<td><Status log={l} /></td>
 						<td class="text-right whitespace-nowrap">{l.input_tokens === null ? '–' : `${count(l.input_tokens)} / ${count(l.output_tokens ?? 0)}`}</td>
 						<td class="text-right">{l.cost_nanos === null ? '–' : money(l.cost_nanos)}</td>

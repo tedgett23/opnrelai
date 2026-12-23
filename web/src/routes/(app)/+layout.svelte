@@ -88,7 +88,7 @@
 		</div>
 	</aside>
 	<main class="min-w-0">
-		<div class="mx-auto max-w-6xl px-4 py-7 md:p-8 xl:p-12">
+		<div class={['mx-auto px-4 py-7 md:p-8 xl:p-12', page.url.pathname === '/logs' ? 'max-w-[100rem]' : 'max-w-6xl']}>
 			{#if data.me.org || page.url.pathname === '/account'}
 				{@render children()}
 			{:else}

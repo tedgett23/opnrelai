@@ -363,6 +363,8 @@ async fn logs_content_only_when_switched_on() {
     n.post("/chat/completions", &headers, ask).await;
     let log = n.log(2).await;
     assert!(log["request"].as_str().unwrap().contains("Classified"));
+    let listed = n.ok("GET", "/logs", Value::Null).await;
+    assert_eq!((&listed["logs"][0]["preview"], &listed["logs"][1]["preview"]), (&json!("Classified"), &Value::Null));
     let response: Value = serde_json::from_str(log["response"].as_str().unwrap()).unwrap();
     assert_eq!(response["choices"][0]["message"], json!({ "role": "assistant", "content": "Secret" }));
     let logged = log["headers"].as_str().unwrap();
@@ -409,7 +411,8 @@ async fn thousand_tokens() -> String {
 
 impl Node {
     async fn ask(&self, key: &str, model: &str) -> u16 {
-        self.post("/chat/completions", &[("x-opnrelai-key", key)], json!({ "model": model })).await.0.as_u16()
+        let ask = json!({ "model": model, "messages": [{ "role": "user", "content": "Hi" }] });
+        self.post("/chat/completions", &[("x-opnrelai-key", key)], ask).await.0.as_u16()
     }
 }
 
@@ -586,6 +589,11 @@ async fn people_only_reach_what_their_role_allows() {
     }
     let hidden = eve.ok("GET", &format!("/logs/{other}"), Value::Null).await;
     assert_eq!((&hidden["request"], &hidden["hidden"]), (&Value::Null, &json!(true)));
+    for (who, preview) in [(&eve, Value::Null), (&n, json!("Hi"))] {
+        let page = who.ok("GET", "/logs", Value::Null).await;
+        let logs = page["logs"].as_array().unwrap();
+        assert!(logs.len() >= 2 && logs.iter().all(|l| l["preview"] == preview), "{page}");
+    }
 
     // Leaving takes the person's keys along, and the install always keeps an administrator.
     eve.ok("DELETE", &format!("/members/{bob_id}"), Value::Null).await;

@@ -150,6 +150,7 @@ struct Row {
     error: Option<String>,
     request: Option<String>,
     response: Option<String>,
+    preview: Option<String>,
 }
 
 impl Row {
@@ -201,10 +202,62 @@ fn digest(mut e: Entry) -> Row {
     }
     let cost = usage.as_ref().and_then(|u| u.charged.map(dollars_to_nanos).or_else(|| Some(e.price.as_ref()?.cost(u))));
     let request = e.request.take().map(|r| String::from_utf8_lossy(&r).into_owned());
+    let preview = request.as_deref().and_then(|r| preview(e.api, r));
     // Postgres text cannot hold NUL. Valid JSON never contains one unescaped.
     let clean = |s: Option<String>| s.map(|s| if s.contains('\0') { s.replace('\0', "\u{fffd}") } else { s });
     let ts = time_of(e.id).unwrap_or_else(Utc::now);
-    Row { ts, usage, cost, reply_bytes, error: clean(error), request: clean(request), response: clean(response), e }
+    Row {
+        ts,
+        usage,
+        cost,
+        reply_bytes,
+        error: clean(error),
+        request: clean(request),
+        response: clean(response),
+        preview: clean(preview),
+        e,
+    }
+}
+
+/// A line that tells one request from another: the last thing the user said, or what a tool was given.
+fn preview(api: Api, request: &str) -> Option<String> {
+    /// The text of a message, whichever way the API writes it.
+    fn said(content: &Value) -> String {
+        match content {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => {
+                let texts = parts.iter().filter_map(|p| p.as_str().or_else(|| p["text"].as_str()));
+                texts.collect::<Vec<_>>().join(" ")
+            }
+            _ => String::new(),
+        }
+    }
+    let v: Value = serde_json::from_str(request).ok()?;
+    let text = match api {
+        Api::Tool => v.as_object().filter(|o| !o.is_empty()).map(|_| request.to_owned())?,
+        Api::Script => v["code"].as_str()?.to_owned(),
+        _ => {
+            let messages = v["messages"].as_array().or_else(|| v["input"].as_array());
+            // Tool results are also sent as the user, without any text.
+            let last = messages.into_iter().flatten().rev().filter(|m| m["role"] == "user");
+            last.map(|m| said(&m["content"]))
+                .find(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| said(if v["prompt"].is_null() { &v["input"] } else { &v["prompt"] }))
+        }
+    };
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+        if let Some((cut, _)) = line.char_indices().nth(200) {
+            line.truncate(cut);
+            line.push('…');
+            break;
+        }
+    }
+    (!line.is_empty()).then_some(line)
 }
 
 /// Vectors are huge and unreadable, so only their length is kept.
@@ -298,9 +351,14 @@ async fn write(db: &PgPool, rows: &[Row]) -> Result<(), sqlx::Error> {
     let bodies: Vec<&Row> =
         rows.iter().filter(|r| r.request.is_some() || r.response.is_some() || r.e.headers.is_some()).collect();
     if !bodies.is_empty() {
-        let mut q = QueryBuilder::new("insert into request_log_bodies (id, ts, headers, request, response) ");
+        let mut q = QueryBuilder::new("insert into request_log_bodies (id, ts, headers, request, response, preview) ");
         q.push_values(bodies, |mut b, r| {
-            b.push_bind(r.e.id).push_bind(r.ts).push_bind(&r.e.headers).push_bind(&r.request).push_bind(&r.response);
+            b.push_bind(r.e.id)
+                .push_bind(r.ts)
+                .push_bind(&r.e.headers)
+                .push_bind(&r.request)
+                .push_bind(&r.response)
+                .push_bind(&r.preview);
         });
         q.push(" on conflict do nothing").build().execute(&mut *tx).await?;
     }
@@ -309,4 +367,42 @@ async fn write(db: &PgPool, rows: &[Row]) -> Result<(), sqlx::Error> {
 
 pub async fn maintain(db: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("select maintain_logs()").execute(db).await.map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn previews_show_what_was_asked() {
+        let cases = [
+            (
+                Api::Chat,
+                r#"{"messages":[{"role":"user","content":"Old"},{"role":"user","content":" Say\n hi "}]}"#,
+                "Say hi",
+            ),
+            // An agent's last message only carries tool results.
+            (
+                Api::Messages,
+                r#"{"messages":[{"role":"user","content":[{"type":"text","text":"Fix it"}]},{"role":"assistant","content":"On it"},
+                    {"role":"user","content":[{"type":"tool_result","content":"done"}]}]}"#,
+                "Fix it",
+            ),
+            (Api::Responses, r#"{"input":"Hello"}"#, "Hello"),
+            (Api::Responses, r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"Hey"}]}]}"#, "Hey"),
+            (Api::Completions, r#"{"prompt":"Once upon"}"#, "Once upon"),
+            (Api::Embeddings, r#"{"input":["one","two"]}"#, "one two"),
+            (Api::Tool, r#"{"query":"OU"}"#, r#"{"query":"OU"}"#),
+            (Api::Script, r#"{"code":"x = 1\nprint(x)"}"#, "x = 1 print(x)"),
+        ];
+        for (api, request, want) in cases {
+            assert_eq!(preview(api, request).as_deref(), Some(want), "{request}");
+        }
+        for (api, request) in [(Api::Tool, "{}"), (Api::Chat, "{}"), (Api::Chat, "not json")] {
+            assert_eq!(preview(api, request), None, "{request}");
+        }
+        let long = preview(Api::Responses, &json!({ "input": "é".repeat(500) }).to_string()).unwrap();
+        assert_eq!((long.chars().count(), long.ends_with('…')), (201, true));
+    }
 }

@@ -62,6 +62,9 @@ struct LogRow {
     cost_nanos: Option<i64>,
     attempts: Value,
     has_content: bool,
+    /// Only in lists, and only for those who may read the content.
+    #[sqlx(default)]
+    preview: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -119,7 +122,8 @@ pub async fn list_logs(State(state): State<AppState>, m: Member, Query(f): Query
     // Taken literally, not as a pattern.
     let q = f.q.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
     let mut logs: Vec<LogRow> = sqlx::query_as(
-        "select * from request_logs
+        "select l.*, case when $15 or l.user_id = $10 or l.team_id = any($11) then b.preview end as preview
+         from (select * from request_logs
          where ts > now() - make_interval(hours => $1) and ($2::uuid is null or (ts, id) < ($3, $2))
            and ($4 = '' or requested_model ilike '%' || $4 || '%' or model ilike '%' || $4 || '%' or provider ilike '%' || $4 || '%')
            and ($5::uuid is null or key_id = $5)
@@ -127,7 +131,8 @@ pub async fn list_logs(State(state): State<AppState>, m: Member, Query(f): Query
            and org_id = $8 and ($9 or user_id = $10 or team_id = any($11))
            and ($14 = '' or ($14 = 'tool') = (api like 'tools/%'))
            and ($12::uuid is null or team_id = $12) and ($13::uuid is null or user_id = $13)
-         order by ts desc, id desc limit $7",
+         order by ts desc, id desc limit $7) l
+         left join request_log_bodies b on b.id = l.id and b.ts = l.ts order by l.ts desc, l.id desc",
     )
     .bind(f.range.hours())
     .bind(f.before)
@@ -143,6 +148,7 @@ pub async fn list_logs(State(state): State<AppState>, m: Member, Query(f): Query
     .bind(f.team)
     .bind(f.user)
     .bind(f.kind)
+    .bind(m.perms.has(Perm::Content))
     .fetch_all(&state.db)
     .await?;
     let more = logs.len() as i64 > PAGE;
