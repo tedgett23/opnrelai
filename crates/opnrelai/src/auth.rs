@@ -3,6 +3,7 @@ use crate::{
     access::{Actor, Perms, audit},
     crypto,
     error::ApiError,
+    sso,
     state::AppState,
 };
 use axum::{
@@ -39,17 +40,17 @@ pub async fn same_origin(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-fn session_token(headers: &HeaderMap) -> Option<&str> {
+pub fn read_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+        .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<Option<User>, ApiError> {
-    let Some(token) = session_token(headers) else { return Ok(None) };
+    let Some(token) = read_cookie(headers, COOKIE) else { return Ok(None) };
     Ok(sqlx::query_as(
         "select u.id, u.email, u.name, u.is_admin from sessions s join users u on u.id = s.user_id
          where s.token_hash = $1 and s.expires_at > now() and not u.disabled",
@@ -59,29 +60,40 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> Result<Optio
     .await?)
 }
 
-fn cookie(state: &AppState, value: &str, max_age: i64) -> [(header::HeaderName, String); 1] {
+/// `hidden` keeps it from the page's own scripts.
+pub fn cookie(state: &AppState, name: &str, value: &str, max_age: i64, hidden: bool) -> (header::HeaderName, String) {
     let secure = if state.config.secure_cookies { "; Secure" } else { "" };
-    [(header::SET_COOKIE, format!("{COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"))]
+    let hidden = if hidden { "; HttpOnly" } else { "" };
+    (header::SET_COOKIE, format!("{name}={value}; Path=/{hidden}; SameSite=Lax; Max-Age={max_age}{secure}"))
 }
 
-pub async fn sign_in(state: &AppState, user: User) -> Result<Response, ApiError> {
+/// Returns the cookie that signs someone in.
+pub async fn new_session(state: &AppState, user: Uuid, days: i32) -> Result<(header::HeaderName, String), ApiError> {
     let token = crypto::new_session_token();
     sqlx::query(
         "insert into sessions (token_hash, user_id, expires_at) values ($1, $2, now() + make_interval(days => $3))",
     )
     .bind(crypto::token_hash(&token).as_slice())
-    .bind(user.id)
-    .bind(SESSION_DAYS)
+    .bind(user)
+    .bind(days)
     .execute(&state.db)
     .await?;
-    Ok((cookie(state, &token, i64::from(SESSION_DAYS) * 86400), Json(json!({ "user": user }))).into_response())
+    Ok(cookie(state, COOKIE, &token, i64::from(days) * 86400, true))
+}
+
+pub async fn sign_in(state: &AppState, user: User) -> Result<Response, ApiError> {
+    let cookie = new_session(state, user.id, SESSION_DAYS).await?;
+    Ok(([cookie], Json(json!({ "user": user }))).into_response())
 }
 
 /// Tells the UI whether to show setup, login or the app.
 pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let ready: bool = sqlx::query_scalar("select exists(select 1 from users)").fetch_one(&state.db).await?;
     let Some(user) = session_user(&state, &headers).await? else {
-        return Ok(Json(json!({ "setup_done": ready, "user": null, "version": env!("CARGO_PKG_VERSION") })));
+        let sso = sso::offered(&state).await?;
+        return Ok(Json(
+            json!({ "setup_done": ready, "user": null, "sso": sso, "version": env!("CARGO_PKG_VERSION") }),
+        ));
     };
     let actor = Actor::load(&state, user).await?;
     let mine: Vec<Uuid> = actor.orgs.keys().copied().collect();
@@ -201,13 +213,13 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<Login>) -> Res
 }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    if let Some(token) = session_token(&headers) {
+    if let Some(token) = read_cookie(&headers, COOKIE) {
         sqlx::query("delete from sessions where token_hash = $1")
             .bind(crypto::token_hash(token).as_slice())
             .execute(&state.db)
             .await?;
     }
-    Ok((cookie(&state, "", 0), StatusCode::NO_CONTENT).into_response())
+    Ok(([cookie(&state, COOKIE, "", 0, true)], StatusCode::NO_CONTENT).into_response())
 }
 
 #[derive(Deserialize)]

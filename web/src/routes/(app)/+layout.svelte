@@ -4,7 +4,7 @@
 	import favicon from '#lib/assets/favicon.svg';
 	import { api, chooseOrg } from '#lib/api.ts';
 	import * as theme from '#lib/theme.svelte.ts';
-	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Plug, ScrollText, Settings, ShieldCheck, Server, Split, Sun, UsersRound, Wrench } from '@lucide/svelte';
+	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogIn, LogOut, Monitor, Moon, Plug, ScrollText, Settings, ShieldCheck, Server, Split, Sun, UsersRound, Wrench } from '@lucide/svelte';
 	import type { LayoutProps } from './$types';
 	let { children, data }: LayoutProps = $props();
 
@@ -33,6 +33,7 @@
 				{ href: '/routes', label: 'Routes', icon: Split, show: data.me.isAdmin },
 				{ href: '/mcp-servers', label: 'MCP servers', icon: Server, show: data.me.isAdmin },
 				{ href: '/organizations', label: 'Organizations', icon: Building2, show: data.me.isAdmin },
+				{ href: '/sso', label: 'Single sign-on', icon: LogIn, show: data.me.isAdmin },
 				{ href: '/accounts', label: 'Accounts', icon: ShieldCheck, show: data.me.isAdmin }
 			]
 		}

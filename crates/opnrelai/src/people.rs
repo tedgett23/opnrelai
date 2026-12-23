@@ -167,7 +167,8 @@ const TEAM_SELECT: &str = concat!(
     limits_json!("l.team_id = t.id"),
     " as limits,
         (select coalesce(jsonb_agg(jsonb_build_object('user_id', u.id, 'name', coalesce(nullif(u.name, ''), u.email),
-            'role', m.role) order by lower(u.email)), '[]')
+            'role', m.role,
+            'sso', (select s.name from sso_connections s where s.id = m.sso_id)) order by lower(u.email)), '[]')
          from team_members m join users u on u.id = m.user_id where m.team_id = t.id) as members,
         (select count(*) from virtual_keys k where k.team_id = t.id) as keys
      from teams t where t.org_id = $1 and ($2::uuid is null or t.id = $2) and ($3 or t.id = any($4))
@@ -250,6 +251,18 @@ pub async fn delete_team(State(state): State<AppState>, m: Member, Path(id): Pat
     // Its keys go with it.
     m.need(Perm::Keys)?;
     let team = find_team(&state, &m, id).await?;
+    // The rule would go too, and with it the access of whoever is only here because of it.
+    let used: Option<String> = sqlx::query_scalar(
+        "select c.name from sso_rules r join sso_connections c on c.id = r.connection_id where r.team_id = $1 limit 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+    if let Some(name) = used {
+        return Err(ApiError::Invalid(format!(
+            "A single sign-on rule of {name} puts people in this team. An install administrator has to change it first"
+        )));
+    }
     let mut tx = state.db.begin().await?;
     sqlx::query("delete from teams where id = $1").bind(id).execute(&mut *tx).await?;
     audit(&mut tx, &m.actor.user, Some(m.org), "team.delete", &team.name, json!({ "keys": team.keys })).await?;
@@ -292,7 +305,7 @@ pub async fn put_team_member(
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "insert into team_members (org_id, team_id, user_id, role) values ($1, $2, $3, $4)
-         on conflict (team_id, user_id) do update set role = excluded.role",
+         on conflict (team_id, user_id) do update set role = excluded.role, sso_id = null",
     )
     .bind(m.org)
     .bind(id)
@@ -337,8 +350,10 @@ pub struct MemberView {
     email: String,
     name: String,
     disabled: bool,
-    /// Has never chosen a password.
+    /// Has no way to sign in yet.
     pending: bool,
+    /// The connection that gave them this place, and may change it or take it away.
+    sso: Option<String>,
     #[serde(skip)]
     is_admin: bool,
     #[serde(skip)]
@@ -361,7 +376,9 @@ impl MemberView {
 }
 
 const MEMBER_SELECT: &str = concat!(
-    "select u.id as user_id, u.email, u.name, u.disabled, u.password_hash is null as pending, u.is_admin,
+    "select u.id as user_id, u.email, u.name, u.disabled, u.is_admin,
+        u.password_hash is null and not exists (select 1 from sso_identities i where i.user_id = u.id) as pending,
+        (select s.name from sso_connections s where s.id = m.sso_id) as sso,
         (select count(*) from org_members o where o.user_id = u.id) as orgs,
         m.role, m.role_id, r.name as role_name, r.permissions, m.models, m.tools, ",
     limits_json!("l.org_id = m.org_id and l.user_id = m.user_id"),
@@ -499,6 +516,7 @@ pub async fn update_member(
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "update org_members set role = coalesce($3, role), role_id = case when $3 is null then role_id else $4 end,
+         sso_id = case when $3 is null then sso_id end,
          models = case when $5 then $6 else models end, tools = case when $7 then $8 else tools end where org_id = $1 and user_id = $2",
     )
     .bind(m.org)
@@ -572,9 +590,13 @@ pub struct UserView {
     disabled: bool,
     pending: bool,
     orgs: Vec<String>,
+    /// What they sign in with, besides a password.
+    sso: Vec<String>,
 }
 
-const USER_SELECT: &str = "select u.id, u.email, u.name, u.is_admin, u.disabled, u.password_hash is null as pending,
+const USER_SELECT: &str = "select u.id, u.email, u.name, u.is_admin, u.disabled,
+        u.password_hash is null and not exists (select 1 from sso_identities i where i.user_id = u.id) as pending,
+        array(select c.name from sso_identities i join sso_connections c on c.id = i.connection_id where i.user_id = u.id order by c.created_at) as sso,
         array(select o.name from org_members m join orgs o on o.id = m.org_id where m.user_id = u.id order by lower(o.name)) as orgs
      from users u where $1::uuid is null or u.id = $1 order by lower(u.email)";
 

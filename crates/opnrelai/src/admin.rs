@@ -6,6 +6,7 @@ use crate::{
     keys, mcp, people,
     pricing::{self, Price},
     snapshot::Kind,
+    sso,
     state::AppState,
     stats,
 };
@@ -33,6 +34,15 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/login", post(auth::login))
         .route("/logout", post(auth::logout))
         .route("/password", post(auth::change_password))
+        .route("/account", get(sso::account))
+        .route("/sso", get(sso::list).post(sso::create))
+        .route("/sso/try", post(sso::try_rules))
+        .route("/sso/callback", get(sso::callback))
+        .route("/sso/{id}", put(sso::update).delete(sso::delete))
+        .route("/sso/{id}/sample", get(sso::sample))
+        .route("/sso/{id}/start", post(sso::start))
+        .route("/sso/{id}/link", axum::routing::delete(sso::unlink))
+        .route("/users/{id}/sso", axum::routing::delete(sso::unlink_user))
         .route("/providers", get(list_providers).post(create_provider))
         .route("/providers/{id}", patch(update_provider).delete(delete_provider))
         .route("/providers/{id}/sync", post(sync_provider))

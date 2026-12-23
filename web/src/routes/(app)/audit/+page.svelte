@@ -14,6 +14,8 @@
 		'role.create': 'Added role', 'role.update': 'Changed role', 'role.delete': 'Deleted role',
 		'key.create': 'Created key', 'key.update': 'Changed key', 'key.delete': 'Deleted key', 'key.view': 'Viewed key',
 		'provider.create': 'Added provider', 'provider.update': 'Changed provider', 'provider.delete': 'Deleted provider', 'price.update': 'Changed the price of',
+		'sso.create': 'Added sign-in connection', 'sso.update': 'Changed sign-in connection', 'sso.delete': 'Deleted sign-in connection',
+		'sso.connect': 'Connected their account to', 'sso.disconnect': 'Disconnected an account from',
 		'route.create': 'Added route', 'route.update': 'Changed route', 'route.delete': 'Deleted route', 'settings.update': 'Changed settings of',
 		'mcp_server.create': 'Added MCP server', 'mcp_server.update': 'Changed MCP server', 'mcp_server.delete': 'Deleted MCP server', 'mcp_server.tools': 'Chose the tools of',
 		'mcp.connect': 'Connected an account to', 'mcp.disconnect': 'Disconnected an account from'

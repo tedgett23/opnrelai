@@ -4,7 +4,7 @@
 	import Confirm from '#lib/components/Confirm.svelte';
 	import InviteLink from '#lib/components/InviteLink.svelte';
 	import Modal from '#lib/components/Modal.svelte';
-	import { Link, Pencil, Plus, Trash2 } from '@lucide/svelte';
+	import { Link, Pencil, Plus, Trash2, Unlink } from '@lucide/svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
 
@@ -19,12 +19,12 @@
 	];
 	let notice = $state(''), error = $state('');
 	let link = $state<{ token: string; email: string } | null>(null);
-	let removing = $state<Account | null>(null), removingRole = $state<CustomRole | null>(null), promoting = $state<Account | null>(null);
+	let removing = $state<Account | null>(null), removingRole = $state<CustomRole | null>(null), unlinking = $state<Account | null>(null), promoting = $state<Account | null>(null);
 	let role = $state<{ id: string | null; name: string; permissions: Perm[] } | null>(null);
 
 	async function run(action: () => Promise<unknown>) {
 		notice = '';
-		removing = removingRole = promoting = null;
+		removing = removingRole = promoting = unlinking = null;
 		try {
 			await action();
 		} catch (e) {
@@ -59,12 +59,13 @@
 					<tr><td><span class="font-medium">{a.name || a.email}</span><span class="block text-xs text-muted">{a.name ? `${a.email}, you` : 'You'}</span></td><td class="text-muted">{a.orgs.join(', ') || 'None'}</td><td>Yes</td><td>On</td><td></td></tr>
 				{:else}
 					<tr>
-						<td><span class="font-medium">{a.name || a.email}</span>{#if a.name}<span class="block text-xs text-muted">{a.email}</span>{/if}{#if a.pending}<span class="block text-xs text-warn">Has not signed in yet</span>{/if}</td>
+						<td><span class="font-medium">{a.name || a.email}</span>{#if a.name}<span class="block text-xs text-muted">{a.email}</span>{/if}{#if a.pending}<span class="block text-xs text-warn">Has not signed in yet</span>{:else if a.sso.length}<span class="block text-xs text-muted">Signs in with {a.sso.join(', ')}</span>{/if}</td>
 						<td class="text-muted">{a.orgs.join(', ') || 'None'}</td>
 						<td><label class="flex items-center gap-2"><input type="checkbox" checked={a.is_admin} onchange={(e) => { if (e.currentTarget.checked) { e.currentTarget.checked = false; promoting = a; } else edit(a, { is_admin: false }); }} />{a.is_admin ? 'Yes' : 'No'}</label></td>
 						<td><label class="flex items-center gap-2"><input type="checkbox" checked={!a.disabled} onchange={(e) => edit(a, { disabled: !e.currentTarget.checked })} />{a.disabled ? 'Off' : 'On'}</label></td>
 						<td class="text-right whitespace-nowrap">
 							<button class="icon-btn" onclick={() => invite(a)} aria-label="Password link for {a.email}" title="Link to choose a new password"><Link size={16} /></button>
+							{#if a.sso.length}<button class="icon-btn" onclick={() => (unlinking = a)} aria-label="Disconnect single sign-on of {a.email}" title="Disconnect single sign-on"><Unlink size={16} /></button>{/if}
 							<button class="icon-btn" onclick={() => (removing = a)} aria-label="Delete {a.email}" title="Delete"><Trash2 size={16} /></button>
 						</td>
 					</tr>
@@ -115,6 +116,9 @@
 {/if}
 {#if promoting}
 	<Confirm title="Make {promoting.email} an install admin?" text="They can then change everything, in every organization, including provider keys and other administrators." action="Make admin" onclose={() => (promoting = null)} onconfirm={() => promoting && edit(promoting, { is_admin: true })} />
+{/if}
+{#if unlinking}
+	<Confirm title="Disconnect {unlinking.email} from {unlinking.sso.join(', ')}?" text="They are signed out. Whoever next signs in there with this email address gets this account, so do this when their account at the provider was made again." action="Disconnect" onclose={() => (unlinking = null)} onconfirm={() => { const a = unlinking; if (a) run(() => api(`/users/${a.id}/sso`, 'DELETE')); }} />
 {/if}
 {#if removing}
 	<Confirm title="Delete {removing.email}?" text="Their account and personal keys are deleted. Logs are kept. To pause the account instead, switch it off." action="Delete account" onclose={() => (removing = null)} onconfirm={() => { const a = removing; if (a) run(() => api(`/users/${a.id}`, 'DELETE')); }} />

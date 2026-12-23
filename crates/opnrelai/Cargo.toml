@@ -38,7 +38,9 @@ tower-http = { version = "0.7.1", features = ["trace", "set-header"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 
 [dev-dependencies]
+aws-lc-rs = { version = "1.20", default-features = false }
 rmcp = { version = "3.17.0", features = ["client", "server", "macros", "elicitation", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
 schemars = "1.2.3"

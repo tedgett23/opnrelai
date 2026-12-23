@@ -7,6 +7,8 @@ export type Status = {
 	setup_done: boolean;
 	user: User | null;
 	version: string;
+	/** What the sign-in page offers besides a password. */
+	sso?: { id: string; name: string }[];
 	orgs?: OrgRef[];
 	/** Teams the person belongs to, and whether they run them. */
 	teams?: Record<string, boolean>;
@@ -22,7 +24,7 @@ export type Limit = {
 /** What can be set on an org, team, person or key. Null models or tools means no restriction. */
 export type Access = { models: string[] | null; tools: string[] | null; limits: Limit[] };
 export type Org = Access & { id: string; name: string; people: number; teams: number; cost_nanos: number };
-export type Team = Access & { id: string; name: string; keys: number; members: { user_id: string; name: string; role: Role }[] };
+export type Team = Access & { id: string; name: string; keys: number; members: { user_id: string; name: string; role: Role; sso: string | null }[] };
 export type Role = 'admin' | 'member';
 export type Person = Access & {
 	user_id: string;
@@ -30,12 +32,41 @@ export type Person = Access & {
 	name: string;
 	disabled: boolean;
 	pending: boolean;
+	/** The sign-in connection that gave them this place. */
+	sso: string | null;
 	role: Role;
 	role_id: string | null;
 	role_name: string | null;
 	teams: string[];
 };
-export type Account = { id: string; email: string; name: string; is_admin: boolean; disabled: boolean; pending: boolean; orgs: string[] };
+export type Account = { id: string; email: string; name: string; is_admin: boolean; disabled: boolean; pending: boolean; orgs: string[]; sso: string[] };
+export type OwnAccount = { has_password: boolean; sso: { id: string; name: string; linked: boolean }[] };
+export type SsoRule = { group_name: string; org_id: string; team_id: string | null; role: Role; role_id: string | null };
+export type Sso = {
+	id: string;
+	name: string;
+	issuer: string;
+	client_id: string;
+	has_secret: boolean;
+	scopes: string;
+	groups_claim: string;
+	domains: string[];
+	trust_email: boolean;
+	enabled: boolean;
+	has_sample: boolean;
+	rules: SsoRule[];
+	people: number;
+};
+export type SsoOrg = { id: string; name: string; teams: { id: string; name: string }[] };
+export type SsoSettings = { connections: Sso[]; orgs: SsoOrg[] };
+/** What a set of rules would do for someone. */
+export type SsoResult = {
+	groups: string[];
+	/** Whether the claim was there at all. */
+	found: boolean;
+	places: { orgs: { org_id: string; role: Role; role_id: string | null }[]; teams: { org_id: string; team_id: string; role: Role }[] };
+	problems: string[];
+};
 export type CustomRole = { id: string; name: string; permissions: Perm[]; people: number };
 export type AuditEntry = { id: string; ts: string; actor: string; action: string; target: string; details: Record<string, unknown>; install: boolean };
 export type Kind = 'openai' | 'anthropic' | 'openrouter' | 'custom';
@@ -218,6 +249,11 @@ export async function api<T>(
 		throw new Error(text);
 	}
 	return data as T;
+}
+
+/** Leaves for the provider, which sends the browser back when done. */
+export async function signInWith(id: string, purpose: 'sign_in' | 'link' | 'test') {
+	location.href = (await api<{ url: string }>(`/sso/${id}/start`, 'POST', { purpose })).url;
 }
 
 export const message = (e: unknown) => (isHttpError(e) ? e.body.message : e instanceof Error ? e.message : String(e));

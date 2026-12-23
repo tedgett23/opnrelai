@@ -200,7 +200,7 @@ impl Access {
 }
 
 /// Matches `*` against any run of characters, including none.
-fn glob(pattern: &str, text: &str) -> bool {
+pub fn glob(pattern: &str, text: &str) -> bool {
     let Some((head, mut rest)) = pattern.split_once('*') else { return pattern == text };
     let Some(mut text) = text.strip_prefix(head) else { return false };
     while let Some((part, tail)) = rest.split_once('*') {

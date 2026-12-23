@@ -68,6 +68,7 @@
 						{#if data.me.can('people')}
 							<select class="field w-auto py-1" aria-label="Role of {p.email}" value={roleOf(p)} onchange={(e) => { const value = e.currentTarget.value; run(() => api(`/members/${p.user_id}`, 'PATCH', body(value))); }}>{#each roles as [value, text] (value)}<option {value}>{text}</option>{/each}</select>
 						{:else}{roles.find(([v]) => v === roleOf(p))?.[1]}{/if}
+						{#if p.sso}<span class="mt-1 block text-xs text-muted">From {p.sso}</span>{/if}
 					</td>
 					<td class="text-muted">{p.teams.join(', ') || 'None'}</td>
 					<td class="text-muted">{p.models ? `${p.models.length} allowed` : 'All'}</td>
@@ -82,7 +83,7 @@
 		</tbody>
 	</table>
 </div>
-<p class="hint mt-3">Members create their own keys and see their own usage. A person's models, tools and limits apply to their personal keys.</p>
+<p class="hint mt-3">Members create their own keys and see their own usage. A person's models, tools and limits apply to their personal keys.{#if data.people.some((p) => p.sso)}{' '}Roles from single sign-on follow the person's groups. Changing one here makes it yours to manage, so signing in no longer changes it or takes it away.{/if}</p>
 
 {#if adding}
 	<Modal title="Add person" onclose={() => (adding = false)}>
@@ -101,5 +102,5 @@
 	<AccessForm title="Access and limits for {editing.name || editing.email}" path="/members/{editing.user_id}" access={editing} above="Everything the organization may use" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
 {/if}
 {#if removing}
-	<Confirm title="Remove {removing.email}?" text="They leave this organization and its teams, and their personal keys here stop working. Their account and logs are kept." action="Remove person" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />
+	<Confirm title="Remove {removing.email}?" text="They leave this organization and its teams, and their personal keys here are deleted. Their account and logs are kept.{removing.sso ? ` They come back when they sign in with ${removing.sso}, unless their groups change.` : ''}" action="Remove person" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />
 {/if}

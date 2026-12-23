@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PATIENCE: Duration = Duration::from_secs(15);
+pub const PATIENCE: Duration = Duration::from_secs(15);
 /// How long a node trusts its copy of a token before looking in Postgres again.
 const FRESH: Duration = Duration::from_secs(60);
 const CALLBACK: &str = "/api/mcp/callback";
@@ -276,6 +276,35 @@ impl Token {
     }
 }
 
+/// Sends a form to a token endpoint, with our credentials.
+pub async fn post_form(
+    state: &AppState,
+    endpoint: &str,
+    client_id: &str,
+    secret: Option<&str>,
+    method: &str,
+    form: &[(&str, &str)],
+) -> Found<(StatusCode, Vec<u8>)> {
+    let mut form = form.to_vec();
+    let mut req = state.http.post(endpoint).timeout(PATIENCE).header(header::ACCEPT, "application/json");
+    match (secret, method) {
+        (Some(secret), "client_secret_post") => form.extend([("client_id", client_id), ("client_secret", secret)]),
+        (Some(secret), _) => {
+            let pair = format!("{}:{}", encode(client_id), encode(secret));
+            req = req.header(header::AUTHORIZATION, format!("Basic {}", STANDARD.encode(pair)));
+        }
+        (None, _) => form.push(("client_id", client_id)),
+    }
+    let res = req
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(query(&form))
+        .send()
+        .await
+        .map_err(|e| format!("{:#}", anyhow::Error::from(e)))?;
+    let status = res.status();
+    Ok((status, small_body(res).await?))
+}
+
 /// The error is None when the server has turned us down for good.
 async fn ask_for_token(
     state: &AppState,
@@ -283,26 +312,10 @@ async fn ask_for_token(
     client: &Registration,
     form: &[(&str, &str)],
 ) -> Result<Answer, Option<String>> {
-    let mut form = form.to_vec();
-    let mut req = state.http.post(endpoint).timeout(PATIENCE).header(header::ACCEPT, "application/json");
-    match (&client.client_secret, client.method.as_str()) {
-        (Some(secret), "client_secret_post") => {
-            form.extend([("client_id", client.client_id.as_str()), ("client_secret", secret.as_str())]);
-        }
-        (Some(secret), _) => {
-            let pair = format!("{}:{}", encode(&client.client_id), encode(secret));
-            req = req.header(header::AUTHORIZATION, format!("Basic {}", STANDARD.encode(pair)));
-        }
-        (None, _) => form.push(("client_id", &client.client_id)),
-    }
-    let res = req
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(query(&form))
-        .send()
-        .await
-        .map_err(|e| Some(format!("{:#}", anyhow::Error::from(e))))?;
-    let status = res.status();
-    let body = small_body(res).await.map_err(Some)?;
+    let (status, body) =
+        post_form(state, endpoint, &client.client_id, client.client_secret.as_deref(), &client.method, form)
+            .await
+            .map_err(Some)?;
     if status.is_success() {
         let answer: Answer =
             serde_json::from_slice(&body).map_err(|_| Some("the answer has no access token".into()))?;
@@ -330,7 +343,7 @@ fn encode(text: &str) -> String {
     query(&[(text, "")]).trim_end_matches('=').into()
 }
 
-async fn small_body(mut res: reqwest::Response) -> Result<Vec<u8>, String> {
+pub async fn small_body(mut res: reqwest::Response) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     while let Some(c) = res.chunk().await.map_err(|_| "the answer broke off")? {
         out.extend_from_slice(&c);
@@ -371,9 +384,9 @@ pub fn challenge(header: &str, name: &str) -> Option<String> {
 }
 
 /// Errors here are shown in the UI.
-type Found<T> = Result<T, String>;
+pub type Found<T> = Result<T, String>;
 
-async fn fetch(state: &AppState, url: &str) -> Option<Value> {
+pub async fn fetch(state: &AppState, url: &str) -> Option<Value> {
     let res = state.http.get(url).timeout(PATIENCE).header(header::ACCEPT, "application/json").send().await.ok()?;
     if !res.status().is_success() {
         return None;
@@ -383,7 +396,7 @@ async fn fetch(state: &AppState, url: &str) -> Option<Value> {
 
 /// A server's metadata must not send us, or anyone's browser, just anywhere. Plain HTTP is only for
 /// servers that are themselves reached that way.
-fn check(url: &str, server: &Url) -> Found<Url> {
+pub fn check(url: &str, server: &Url) -> Found<Url> {
     let parsed = Url::parse(url).map_err(|_| format!("The server gave an invalid address: {url}"))?;
     let ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && server.scheme() == "http");
     if ok && parsed.has_host() {
@@ -405,7 +418,7 @@ struct Discovered {
     resource: String,
 }
 
-fn strings(v: &Value) -> Vec<String> {
+pub fn strings(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(Into::into)).collect()
 }
 
@@ -537,15 +550,13 @@ fn join_scopes(a: &str, b: &str) -> String {
     all.join(" ")
 }
 
-impl Discovered {
-    /// How to authenticate with a secret when nobody has said.
-    fn secret_method(&self) -> &'static str {
-        let knows = |m: &str| self.methods.iter().any(|x| x == m);
-        if !knows("client_secret_basic") && knows("client_secret_post") {
-            "client_secret_post"
-        } else {
-            "client_secret_basic"
-        }
+/// How to authenticate with a secret when nobody has said.
+pub fn secret_method(known: &[String]) -> &'static str {
+    let knows = |m: &str| known.iter().any(|x| x == m);
+    if !knows("client_secret_basic") && knows("client_secret_post") {
+        "client_secret_post"
+    } else {
+        "client_secret_basic"
     }
 }
 
@@ -574,7 +585,7 @@ async fn registration(state: &AppState, server: &Server, d: &Discovered, origin:
         }
         Some(r) if r.by_hand && !r.issuer.is_empty() => return Ok(r),
         Some(r) if !r.by_hand && r.issuer == d.issuer && r.redirect_uri == redirect_uri => return Ok(r),
-        Some(r) if r.by_hand => Registration { method: d.secret_method().into(), ..r },
+        Some(r) if r.by_hand => Registration { method: secret_method(&d.methods).into(), ..r },
         _ => {
             // The specification prefers client documents, but those need an authorization server that
             // can reach this gateway, and most gateways are on a private network. If it cannot, only
@@ -620,7 +631,7 @@ async fn register(
     local: bool,
 ) -> Found<Registration> {
     let public = d.methods.is_empty() || d.methods.iter().any(|m| m == "none");
-    let method = if public { "none" } else { d.secret_method() };
+    let method = if public { "none" } else { secret_method(&d.methods) };
     let ask = json!({
         "client_name": "OpnRelAI",
         "redirect_uris": [redirect_uri],

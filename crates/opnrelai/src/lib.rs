@@ -15,6 +15,7 @@ pub mod record;
 pub mod relay;
 pub mod snapshot;
 pub mod sse;
+pub mod sso;
 pub mod state;
 pub mod stats;
 pub mod translate;

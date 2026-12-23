@@ -96,7 +96,7 @@
 		<ul class="divide-y divide-line">
 			{#each members.members as m (m.user_id)}
 				<li class="flex items-center gap-2 py-2">
-					<span class="min-w-0 flex-1 truncate">{m.name}</span>
+					<span class="min-w-0 flex-1 truncate">{m.name}{#if m.sso}<span class="block text-xs text-muted">From {m.sso}</span>{/if}</span>
 					<select class="field w-auto py-1" aria-label="Role of {m.name}" value={m.role} onchange={(e) => member(m.user_id, e.currentTarget.value)}><option value="member">Member</option><option value="admin">Team admin</option></select>
 					<button class="icon-btn" aria-label="Remove {m.name}" title="Remove" onclick={() => member(m.user_id, null)}><X size={16} /></button>
 				</li>
@@ -108,7 +108,7 @@
 				{#each others as p (p.user_id)}<option value={p.user_id}>{p.name ? `${p.name} (${p.email})` : p.email}</option>{/each}
 			</select>
 		{:else}<p class="mt-3 text-muted">Everyone in the organization is in this team.</p>{/if}
-		<p class="hint">Team admins manage the team's people and keys, and can read its logs, including saved conversations. Removing someone deletes their personal keys in this team.</p>
+		<p class="hint">Team admins manage the team's people and keys, and can read its logs, including saved conversations. Removing someone deletes their personal keys in this team.{#if members.members.some((m) => m.sso)}{' '}Places from single sign-on follow the person's groups, until you change the role here.{/if}</p>
 		{#if error}<p class="mt-3 text-danger" role="alert">{error}</p>{/if}
 		<div class="mt-5 text-right"><button class="btn" onclick={() => (openId = '')}>Close</button></div>
 	</Modal>
