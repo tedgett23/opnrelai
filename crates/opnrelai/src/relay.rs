@@ -5,8 +5,9 @@ use crate::{
     limits::Refusal,
     logs::{AttemptLog, Entry, Receipt},
     pricing,
+    providers::Kind,
     record::Capture,
-    snapshot::{Api, Kind, NoRoute, Provider, Snapshot, VirtualKey},
+    snapshot::{Api, NoRoute, Provider, Snapshot, VirtualKey},
     sse::Splitter,
     state::AppState,
     translate::{self, ChatToMessages, HideUsage, MessagesToChat},
@@ -359,7 +360,7 @@ impl Call<'_> {
         if plan.is_empty() {
             return Err(unknown());
         }
-        plan.retain(|a| a.provider.kind.serves(self.api).is_some());
+        plan.retain(|a| a.provider.kind.serves(&a.model, self.api).is_some());
         if plan.is_empty() {
             let message = format!("The provider of `{}` does not support {}", self.ask.model, self.api.path());
             return Err(RelayError::new(StatusCode::BAD_REQUEST, "unsupported_endpoint", message));
@@ -424,14 +425,15 @@ impl Call<'_> {
     #[allow(clippy::result_large_err)]
     async fn attempt(&self, a: &Attempt) -> Result<Reply, (Option<u16>, Failure)> {
         let provider = &a.provider;
-        let api = provider.kind.serves(self.api).expect("unsupported attempts were removed");
+        let api = provider.kind.serves(&a.model, self.api).expect("unsupported attempts were removed");
         let refuse = |message: String| {
             (None, Failure::Skip(RelayError::new(StatusCode::BAD_REQUEST, "unsupported_request", message)))
         };
         let (body, hide_usage) = self.body_for(a, api).map_err(refuse)?;
+        let body = if api == Api::Chat { provider.kind.fit(body) } else { body };
         let (headers, own_key) = upstream_headers(a, api, self.headers);
         let query = self.query.filter(|_| api == self.api).map_or(String::new(), |q| format!("?{q}"));
-        let url = format!("{}{}{query}", provider.base_url, api.path());
+        let url = format!("{}{}{query}", provider.kind.base_for(&provider.base_url, &a.model), api.path());
         let sent = self.state.http.post(url).headers(headers).body(body).send().await;
         let upstream = match sent {
             Ok(r) => r,
@@ -451,13 +453,13 @@ impl Call<'_> {
         let said =
             translate::error_message(&body).unwrap_or_else(|| format!("{} returned HTTP {status}", provider.name));
         tracing::debug!(provider = provider.name, %status, "provider refused: {said}");
-        let mut error = RelayError::new(status, "provider_error", said);
+        let mut error = RelayError::new(status, "provider_error", said.clone());
         error.retry_after = retry_after;
         if api == self.api && serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_ok() {
             error.raw = Some(body);
         }
         let failure = match status.as_u16() {
-            401 | 403 if own_key => {
+            _ if own_key && provider.kind.refused_key(status, &said) => {
                 self.state.health.rest_key(a, Duration::from_secs(60));
                 // The provider's own words may quote part of the key, and a 401 would tell the
                 // caller that their key is wrong when it is ours.
@@ -492,7 +494,7 @@ impl Call<'_> {
     }
 
     fn body_for(&self, a: &Attempt, api: Api) -> Result<(Bytes, bool), String> {
-        let known = pricing::known(a.provider.kind, &a.model);
+        let known = pricing::traits(a.provider.kind, &a.model);
         if api == self.api {
             let ask_usage = api == Api::Chat && self.ask.stream && self.ask.usage_unset;
             if self.ask.model == a.model && !ask_usage {
@@ -505,9 +507,11 @@ impl Call<'_> {
             return Ok((body.into(), ask_usage));
         }
         let req: Value = serde_json::from_slice(self.body).map_err(|e| format!("Invalid request body: {e}"))?;
+        // These take the new name for the limit on tokens, and some of their models refuse the old one.
+        let openai = matches!(a.provider.kind, Kind::OpenAi | Kind::Azure) || a.model.starts_with("openai.gpt-");
         let out = match api {
             Api::Messages => translate::chat_to_messages(&req, &a.model, known)?,
-            _ => translate::messages_to_chat(&req, &a.model, a.provider.kind == Kind::OpenAi, known)?,
+            _ => translate::messages_to_chat(&req, &a.model, openai, known)?,
         };
         Ok((out.to_string().into(), false))
     }
@@ -559,8 +563,9 @@ fn upstream_headers(a: &Attempt, api: Api, incoming: &HeaderMap) -> (HeaderMap, 
     // Forwarded credentials replace the stored key.
     let forwarded = out.contains_key(header::AUTHORIZATION) || out.contains_key(API_KEY);
     if let (false, Some(key)) = (forwarded, &a.key) {
-        let name = if a.provider.kind == Kind::Anthropic { API_KEY } else { header::AUTHORIZATION };
-        out.insert(name, key.secret.clone());
+        let (name, value) =
+            a.provider.kind.credential(&a.model, key.secret.as_bytes()).expect("a stored key is a valid header");
+        out.insert(name, value);
     }
     (out, !forwarded)
 }
@@ -809,7 +814,7 @@ mod tests {
     use crate::snapshot::ProviderKey;
 
     fn attempt(kind: Kind, forward: &[&str]) -> Attempt {
-        let secret = kind.credential(b"stored").unwrap().1;
+        let secret = HeaderValue::from_static("stored");
         let provider = Provider {
             forward_headers: forward.iter().map(|h| h.parse().unwrap()).collect(),
             ..Provider::empty("p", kind)

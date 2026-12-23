@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { api, message, SENSITIVE, type Kind, type OrgRef, type Provider } from '#lib/api.ts';
 	import Modal from '#lib/components/Modal.svelte';
+	import SearchSelect from '#lib/components/SearchSelect.svelte';
 	import { Plus, TriangleAlert, X } from '@lucide/svelte';
 	let { provider, orgs, onclose, onsaved }: {
 		orgs: OrgRef[];
@@ -12,16 +13,37 @@
 	// The form edits its own copy; it is recreated each time it opens.
 	// svelte-ignore state_referenced_locally
 	const start = provider;
-	const KINDS: [Kind, string, string][] = [
-		['openai', 'OpenAI', 'api.openai.com'],
-		['anthropic', 'Anthropic', 'api.anthropic.com'],
-		['openrouter', 'OpenRouter', 'openrouter.ai'],
-		['custom', 'Custom', 'Any OpenAI-compatible URL']
+	const KINDS: { value: Kind; label: string; also?: string; always?: boolean }[] = [
+		{ value: 'anthropic', label: 'Anthropic', also: 'claude' },
+		{ value: 'bedrock', label: 'AWS Bedrock', also: 'amazon' },
+		{ value: 'azure', label: 'Azure', also: 'microsoft foundry openai' },
+		{ value: 'cerebras', label: 'Cerebras' },
+		{ value: 'deepinfra', label: 'DeepInfra', also: 'deep infra' },
+		{ value: 'deepseek', label: 'DeepSeek', also: 'deep seek' },
+		{ value: 'fireworks', label: 'Fireworks AI' },
+		{ value: 'gemini', label: 'Google Gemini' },
+		{ value: 'groq', label: 'Groq' },
+		{ value: 'mistral', label: 'Mistral' },
+		{ value: 'ollama', label: 'Ollama', also: 'local' },
+		{ value: 'openai', label: 'OpenAI', also: 'gpt open ai' },
+		{ value: 'openrouter', label: 'OpenRouter', also: 'open router' },
+		{ value: 'together', label: 'Together AI' },
+		{ value: 'xai', label: 'xAI', also: 'grok' },
+		{ value: 'custom', label: 'Custom (OpenAI-compatible)', always: true }
 	];
+	const URLS: Partial<Record<Kind, [label: string, example: string, hint: string]>> = {
+		azure: ['Endpoint', 'https://my-resource.openai.azure.com', 'From the resource in the Azure portal.'],
+		ollama: ['Address', 'http://10.0.0.5:11434', 'As seen from the server OpnRelAI runs on.'],
+		custom: ['Base URL', 'http://10.0.0.5:8000/v1', 'Anything that speaks the OpenAI API.']
+	};
 	let orgId = $state<string | null>(null);
 	let kind = $state<Kind>(start?.kind ?? 'openai');
 	let name = $state(start?.name ?? 'openai');
 	let baseUrl = $state(start?.base_url ?? '');
+	let region = $state('us-east-1');
+	let models = $state(start?.models.join('\n') ?? '');
+	const url = $derived(URLS[kind] ?? URLS.custom!);
+	const keyless = $derived(kind === 'custom' || kind === 'ollama');
 	type Row = { n: number; id?: string; hint?: string; key: string; weight: number };
 	let next = 0;
 	const stored: Row[] = start?.keys.map((k) => ({ n: next++, id: k.id, hint: k.hint, key: '', weight: k.weight })) ?? [];
@@ -34,21 +56,24 @@
 	const risky = $derived(list.filter((h) => SENSITIVE.includes(h) && !start?.forward_headers.includes(h)));
 
 	function choose(k: Kind) {
+		if (k === kind) return;
 		// Follow the type until the name has been edited.
-		if (name === '' || KINDS.some(([kind]) => kind === name)) name = k === 'custom' ? '' : k;
+		if (name === '' || KINDS.some((o) => o.value === name)) name = k === 'custom' ? '' : k;
 		kind = k;
+		baseUrl = '';
+		models = '';
 	}
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
 		busy = true;
 		error = '';
-		const body = { name, keys: keys.filter((k) => k.id || k.key.trim()).map(({ id, key, weight }) => ({ id, key, weight })), forward_headers: list, acknowledge_sensitive: acknowledged };
+		const body = { name, keys: keys.filter((k) => k.id || k.key.trim()).map(({ id, key, weight }) => ({ id, key, weight })), forward_headers: list, acknowledge_sensitive: acknowledged, models: models.split(/[\n,]+/).map((m) => m.trim()).filter(Boolean) };
 		try {
 			if (start) {
 				await api(`/providers/${start.id}`, 'PATCH', { ...body, base_url: baseUrl });
 				onsaved(null);
 			} else {
-				const res = await api<{ warning: string | null }>('/providers', 'POST', { ...body, org_id: orgId, kind, base_url: baseUrl });
+				const res = await api<{ warning: string | null }>('/providers', 'POST', { ...body, org_id: orgId, kind, base_url: kind === 'bedrock' ? `https://bedrock-mantle.${region.trim()}.api.aws/v1` : baseUrl });
 				onsaved(res.warning);
 			}
 		} catch (err) {
@@ -61,23 +86,35 @@
 <Modal title={start ? `Edit ${start.name}` : 'Add provider'} {onclose}>
 	<form onsubmit={submit} class="space-y-4">
 		{#if !start}
-			<fieldset class="grid grid-cols-2 gap-2">
-				<legend class="label">Type</legend>
-				{#each KINDS as [value, label, hint] (value)}
-					<label class="cursor-pointer rounded-md border border-line p-3 has-checked:border-accent has-focus-visible:outline-2 has-focus-visible:outline-accent">
-						<input class="sr-only" type="radio" name="kind" {value} checked={kind === value} onchange={() => choose(value)} />
-						<span class="block font-medium">{label}</span><span class="text-xs text-muted">{hint}</span>
-					</label>
-				{/each}
-			</fieldset>
+			<div>
+				<label class="label" for="p-kind">Type</label>
+				<SearchSelect id="p-kind" options={KINDS} value={kind} onpick={choose} />
+			</div>
 		{/if}
 		<div>
 			<label class="label" for="p-name">Name</label>
 			<input id="p-name" class="field" required maxlength="63" placeholder="local-vllm" aria-describedby="p-name-hint" bind:value={name} />
 			<p class="hint" id="p-name-hint">Apps ask for models as <code>{name || 'name'}/model</code>.</p>
 		</div>
-		{#if kind === 'custom' || start}
-			<div><label class="label" for="p-url">Base URL</label><input id="p-url" class="field" type="url" required placeholder="http://10.0.0.5:8000/v1" bind:value={baseUrl} /></div>
+		{#if start || URLS[kind]}
+			<div>
+				<label class="label" for="p-url">{start ? 'Base URL' : url[0]}</label>
+				<input id="p-url" class="field" type="url" required placeholder={url[1]} aria-describedby={start ? undefined : 'p-url-hint'} bind:value={baseUrl} />
+				{#if !start}<p class="hint" id="p-url-hint">{url[2]}</p>{/if}
+			</div>
+		{:else if kind === 'bedrock'}
+			<div>
+				<label class="label" for="p-region">Region</label>
+				<input id="p-region" class="field" required pattern="[a-z0-9\-]+" aria-describedby="p-region-hint" bind:value={region} />
+				<p class="hint" id="p-region-hint">Create an Amazon Bedrock API key for this region in the AWS console.</p>
+			</div>
+		{/if}
+		{#if kind === 'azure' || kind === 'custom'}
+			<div>
+				<label class="label" for="p-models">{kind === 'azure' ? 'Deployments' : 'Models'}{#if kind === 'custom'}{' '}<span class="font-normal text-muted">(optional)</span>{/if}</label>
+				<textarea id="p-models" class="field h-auto py-2" rows="3" required={kind === 'azure'} aria-describedby="p-models-hint" bind:value={models}></textarea>
+				<p class="hint" id="p-models-hint">{kind === 'azure' ? 'One name per line. Azure does not list them. Prices are found if a deployment has the name of its model.' : 'One name per line, if the endpoint cannot list them itself.'}</p>
+			</div>
 		{/if}
 		{#if !start && orgs.length > 1}
 			<div><label class="label" for="org">Used by</label><select id="org" class="field" bind:value={orgId}><option value={null}>Every organization</option>{#each orgs as o (o.id)}<option value={o.id}>Only {o.name}</option>{/each}</select></div>
@@ -88,7 +125,7 @@
 				{#each keys as k, i (k.n)}
 					<div class="flex items-center gap-2">
 						{#if k.id}<span class="field min-w-0 flex-1 bg-page text-muted">Stored key {k.hint}</span>
-						{:else}<input class="field min-w-0 flex-1" type="password" autocomplete="off" aria-label="API key" placeholder={kind === 'custom' ? 'Optional' : 'Paste the key'} bind:value={k.key} />{/if}
+						{:else}<input class="field min-w-0 flex-1" type="password" autocomplete="off" aria-label="API key" placeholder={keyless ? 'Optional' : 'Paste the key'} bind:value={k.key} />{/if}
 						{#if keys.length > 1}<label class="flex items-center gap-1.5 text-muted">Weight<input class="field w-16 px-2" type="number" min="1" max="1000" required bind:value={k.weight} /></label>{/if}
 						{#if k.id || keys.length > 1}<button type="button" class="icon-btn" aria-label="Remove this key" onclick={() => { keys.splice(i, 1); if (!keys.length) keys.push({ n: next++, key: '', weight: 1 }); }}><X size={16} /></button>{/if}
 					</div>

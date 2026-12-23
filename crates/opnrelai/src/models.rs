@@ -1,9 +1,9 @@
 //! What models providers have and what they cost, refreshed every day.
-use crate::{pricing::Price, snapshot::Kind, state::AppState};
+use crate::{pricing::Price, providers::Kind, state::AppState, translate::error_message};
 use anyhow::{Context, Result, ensure};
-use http::StatusCode;
-use serde::{Deserialize, Deserializer, de};
-use serde_json::Value;
+use futures_util::StreamExt;
+use serde::{Deserializer, de};
+use serde_json::{Value, json};
 use sqlx::{PgConnection, types::Json};
 use std::{collections::HashMap, fmt, time::Duration};
 use uuid::Uuid;
@@ -18,39 +18,31 @@ struct Listed {
     contexts: HashMap<String, i64>,
 }
 
-/// Custom endpoints the price list knows, and what it calls them.
+/// Custom endpoints the price list knows, and what it calls them. Those with a type of their own are not repeated.
 const HOSTS: &[(&str, &str)] = &[
-    ("api.openai.com", "openai"),
-    ("api.anthropic.com", "anthropic"),
-    ("api.groq.com", "groq"),
     ("api.together.xyz", "together_ai"),
-    ("api.together.ai", "together_ai"),
-    ("api.mistral.ai", "mistral"),
-    ("api.fireworks.ai", "fireworks_ai"),
-    ("api.deepseek.com", "deepseek"),
-    ("api.x.ai", "xai"),
     ("api.perplexity.ai", "perplexity"),
-    ("api.cerebras.ai", "cerebras"),
-    ("api.deepinfra.com", "deepinfra"),
     ("api.novita.ai", "novita"),
     ("api.sambanova.ai", "sambanova"),
     ("api.moonshot.ai", "moonshot"),
     ("api.z.ai", "zai"),
-    ("generativelanguage.googleapis.com", "gemini"),
     ("ai-gateway.vercel.sh", "vercel_ai_gateway"),
 ];
 
 fn list_name(kind: Kind, base_url: &str) -> Option<&'static str> {
-    match kind {
-        Kind::OpenAi => Some("openai"),
-        Kind::Anthropic => Some("anthropic"),
-        // Publishes its own prices.
-        Kind::OpenRouter => None,
-        Kind::Custom => {
-            let url = reqwest::Url::parse(base_url).ok()?;
-            HOSTS.iter().find(|(host, _)| url.host_str() == Some(host)).map(|(_, name)| *name)
-        }
+    if kind != Kind::Custom {
+        return kind.list_name();
     }
+    let url = reqwest::Url::parse(base_url).ok()?;
+    let host = url.host_str()?;
+    let typed = Kind::all().find(|k| {
+        k.default_url().and_then(|u| reqwest::Url::parse(u).ok()).is_some_and(|u| u.host_str() == Some(host))
+    });
+    typed.and_then(Kind::list_name).or_else(|| HOSTS.iter().find(|(h, _)| *h == host).map(|(_, name)| *name))
+}
+
+fn is_listed(name: &str) -> bool {
+    Kind::all().any(|k| k.list_name() == Some(name)) || HOSTS.iter().any(|(_, known)| *known == name)
 }
 
 // ---- Daily refresh ----
@@ -155,11 +147,16 @@ async fn apply_list(tx: &mut PgConnection, id: Uuid, kind: Kind, base_url: &str)
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
+    let host = reqwest::Url::parse(base_url).ok().and_then(|u| u.host_str().map(str::to_owned));
+    let region = host.filter(|_| kind == Kind::Bedrock).and_then(|h| h.split('.').nth(1).map(str::to_owned));
     let (mut names, mut values, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
     for (model, old, old_size) in models {
         // Gemini lists its models as `models/name`.
         let name = model.strip_prefix("models/").unwrap_or(&model);
-        let (new, size) = (prices.get(name), contexts.get(name).copied());
+        // Some of Bedrock's prices depend on the region.
+        let local = region.as_ref().map(|r| format!("{r}/{name}")).filter(|n| prices.contains_key(n));
+        let new = prices.get(local.as_deref().unwrap_or(name));
+        let size = contexts.get(name).copied();
         if old.as_ref().map(|p| &p.0) != new || old_size != size {
             sizes.push(size);
             values.push(new.map(|p| Json(p.clone())));
@@ -193,10 +190,13 @@ fn read_list(body: &[u8]) -> Result<PriceList> {
                 let provider = m["litellm_provider"].as_str().or(m["provider"].as_str()).unwrap_or_default();
                 let provider = if provider == "text-completion-openai" { "openai" } else { provider };
                 let text = matches!(m["mode"].as_str(), Some("chat" | "responses" | "completion" | "embedding"));
-                if !text || !HOSTS.iter().any(|(_, known)| *known == provider) {
+                let model = name.strip_prefix(provider).and_then(|n| n.strip_prefix('/')).unwrap_or(&name);
+                // Azure's Claude models are listed apart from its others.
+                let claude = provider == "azure_ai" && model.starts_with("claude");
+                let provider = if claude { "azure" } else { provider };
+                if !text || !is_listed(provider) {
                     continue;
                 }
-                let model = name.strip_prefix(provider).and_then(|n| n.strip_prefix('/')).unwrap_or(&name);
                 if let Some(price) = list_price(&m) {
                     out.entry(provider.into()).or_default().prices.insert(model.into(), price);
                 }
@@ -248,7 +248,7 @@ fn per_million(per_token: f64) -> f64 {
 }
 
 /// A price from a provider's model list, in any of the formats we know.
-fn own_price(m: &Value) -> Option<Price> {
+fn own_price(kind: Kind, m: &Value) -> Option<Price> {
     // DeepInfra: numbers, per million.
     let d = &m["metadata"]["pricing"];
     if let Some(input) = d["input_tokens"].as_f64() {
@@ -256,6 +256,12 @@ fn own_price(m: &Value) -> Option<Price> {
         return Price { input, output, cache_read: d["cache_read_tokens"].as_f64(), ..Default::default() }.usable();
     }
     let p = &m["pricing"];
+    // Together: numbers, per million.
+    if kind == Kind::Together
+        && let Some(input) = p["input"].as_f64()
+    {
+        return Price { input, output: p["output"].as_f64().unwrap_or(0.0), ..Default::default() }.usable();
+    }
     let number = |v: &Value| match v {
         // OpenRouter: text, per token.
         Value::String(s) => s.parse().ok().map(per_million),
@@ -282,52 +288,106 @@ fn own_price(m: &Value) -> Option<Price> {
     out.usable()
 }
 
-/// Replaces the stored model list with the provider's own. Errors are worded for the UI.
-/// `automatic` is for when nobody is looking, and mistrusts an empty list.
-pub async fn sync(state: &AppState, id: Uuid, automatic: bool) -> Result<()> {
-    let (base, kind): (String, String) =
-        sqlx::query_as("select base_url, kind from providers where id = $1").bind(id).fetch_one(&state.db).await?;
-    let kind = Kind::parse(&kind).context("unknown provider type")?;
+struct Found {
+    name: String,
+    price: Option<Price>,
+    context: Option<i64>,
+}
+
+/// Asks the provider which models it has.
+async fn ask(state: &AppState, id: Uuid, kind: Kind, base: &str) -> Result<Vec<Found>> {
     let key: Option<(Uuid, Vec<u8>)> =
         sqlx::query_as("select id, key_enc from provider_keys where provider_id = $1 order by created_at, id limit 1")
             .bind(id)
             .fetch_optional(&state.db)
             .await?;
-    let mut url = format!("{base}/models");
-    if kind == Kind::Anthropic {
-        url += "?limit=1000";
-    }
-    let mut req = state.http.get(url).timeout(Duration::from_secs(15));
+    let key = key.map(|(id, sealed)| state.vault.unseal(&sealed, id.as_bytes())).transpose()?;
+    let credential = key.map(|k| kind.credential("", &k)).transpose()?;
+    let signed = |mut req: reqwest::RequestBuilder| {
+        if let Some((name, value)) = &credential {
+            req = req.header(name, value);
+        }
+        req.timeout(Duration::from_secs(15))
+    };
+    let more = if kind == Kind::Anthropic { "?limit=1000" } else { "" };
+    let mut req = signed(state.http.get(format!("{base}/models{more}")));
     // Not for the others: OpenRouter answers this header with a short list in Anthropic's format.
     if kind == Kind::Anthropic {
         req = req.header("anthropic-version", "2023-06-01");
-    }
-    if let Some((key_id, sealed)) = key {
-        let (name, value) = kind.credential(&state.vault.unseal(&sealed, key_id.as_bytes())?)?;
-        req = req.header(name, value);
     }
     let res = req.send().await.map_err(|e| {
         tracing::warn!("model list request failed: {:#}", anyhow::Error::from(e));
         anyhow::anyhow!("Could not reach the provider to list its models. Check the URL")
     })?;
-    match res.status() {
-        s if s.is_success() => {}
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => anyhow::bail!("The provider rejected the API key"),
-        s => anyhow::bail!("The provider did not return a model list (HTTP {})", s.as_u16()),
-    }
+    let status = res.status();
     let body = body(res, 16).await?;
-    #[derive(Deserialize)]
-    struct List {
-        data: Vec<Value>,
+    if !status.is_success() {
+        let said = error_message(&body).unwrap_or_default();
+        ensure!(!kind.refused_key(status, &said), "The provider rejected the API key");
+        anyhow::bail!("The provider did not return a model list (HTTP {})", status.as_u16());
     }
-    let list: List =
-        serde_json::from_slice(&body).context("The provider returned a model list in an unknown format")?;
+    let unknown = "The provider returned a model list in an unknown format";
+    let list: Value = serde_json::from_slice(&body).context(unknown)?;
+    // Together sends the bare list.
+    let list = list["data"].as_array().or(list.as_array()).context(unknown)?;
+    let mut found = Vec::new();
+    for m in list {
+        let name = m["id"].as_str().context(unknown)?;
+        let name = if kind == Kind::Gemini { name.trim_start_matches("models/") } else { name };
+        found.push(Found { name: name.into(), price: own_price(kind, m), context: context(m) });
+    }
+    if kind == Kind::Ollama {
+        let root = base.trim_end_matches("/v1");
+        let loaded = answer(signed(state.http.get(format!("{root}/api/ps")))).await.unwrap_or_default();
+        let asks: Vec<_> = found
+            .iter()
+            .map(|m| json!({ "model": m.name }).to_string())
+            .map(|ask| answer(signed(state.http.post(format!("{root}/api/show")).body(ask))))
+            .collect();
+        let about: Vec<_> = futures_util::stream::iter(asks).buffered(8).collect().await;
+        for (m, about) in found.iter_mut().zip(about) {
+            m.context = ollama_context(&m.name, &loaded, &about.unwrap_or_default());
+        }
+    }
+    Ok(found)
+}
+
+async fn answer(req: reqwest::RequestBuilder) -> Option<Value> {
+    let res = req.send().await.ok()?.error_for_status().ok()?;
+    serde_json::from_slice(&body(res, 16).await.ok()?).ok()
+}
+
+/// What a loaded model was given, or its own setting, or else the most it can take.
+fn ollama_context(name: &str, loaded: &Value, about: &Value) -> Option<i64> {
+    let running = loaded["models"].as_array().into_iter().flatten().find(|m| m["name"] == name);
+    let set = || {
+        let lines = about["parameters"].as_str()?.lines();
+        lines.filter_map(|l| l.trim().strip_prefix("num_ctx")?.trim().parse().ok()).next()
+    };
+    let most = || about["model_info"].as_object()?.iter().find(|(k, _)| k.ends_with(".context_length"))?.1.as_i64();
+    let size = running.and_then(|m| m["context_length"].as_i64()).or_else(set).or_else(most);
+    size.filter(|n| *n > 0)
+}
+
+/// Replaces the stored model list with the provider's own. Errors are worded for the UI.
+/// `automatic` is for when nobody is looking, and mistrusts an empty list.
+pub async fn sync(state: &AppState, id: Uuid, automatic: bool) -> Result<()> {
+    let (base, kind, named): (String, String, Vec<String>) =
+        sqlx::query_as("select base_url, kind, models from providers where id = $1")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await?;
+    let kind = Kind::parse(&kind).context("unknown provider type")?;
+    let found = if named.is_empty() {
+        ask(state, id, kind, &base).await?
+    } else {
+        named.into_iter().map(|name| Found { name, price: None, context: None }).collect()
+    };
     let (mut models, mut prices, mut contexts) = (Vec::new(), Vec::new(), Vec::new());
-    for m in &list.data {
-        let name = m["id"].as_str().context("The provider returned a model list in an unknown format")?;
-        models.push(name.to_owned());
-        prices.push(own_price(m).map(Json));
-        contexts.push(context(m));
+    for m in found {
+        models.push(m.name);
+        prices.push(m.price.map(Json));
+        contexts.push(m.context);
     }
     let mut tx = state.db.begin().await?;
     if automatic && models.is_empty() {
@@ -375,7 +435,6 @@ pub async fn sync(state: &AppState, id: Uuid, automatic: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn reads_the_price_list() {
@@ -386,11 +445,14 @@ mod tests {
                 "input_cost_per_token_above_272k_tokens_priority": 9e-6, "input_cost_per_token_above_500k_tokens": 7e-6 },
             "groq/meta/llama": { "provider": "groq", "mode": "chat", "input_cost_per_token": 5.9e-7, "output_cost_per_token": 7.9e-7 },
             "groq/voice": { "provider": "groq", "mode": "audio_speech", "input_cost_per_token": 1 },
-            "azure/gpt": { "litellm_provider": "azure", "mode": "chat", "input_cost_per_token": 1 },
+            "cohere/x": { "litellm_provider": "cohere", "mode": "chat", "input_cost_per_token": 1 },
+            "azure_ai/claude-x": { "litellm_provider": "azure_ai", "mode": "chat", "input_cost_per_token": 1e-6 },
+            "azure_ai/other": { "litellm_provider": "azure_ai", "mode": "chat", "input_cost_per_token": 1 },
             "free-form": { "litellm_provider": "openai", "mode": "chat" },
         });
         let list = read_list(list.to_string().as_bytes()).unwrap();
-        assert_eq!((list.len(), list["openai"].prices.len(), list["groq"].prices.len()), (2, 1, 1));
+        assert_eq!((list.len(), list["openai"].prices.len(), list["groq"].prices.len()), (3, 1, 1));
+        assert_eq!((list["azure"].prices.len(), list["azure"].prices["claude-x"].input), (1, 1.0));
         assert_eq!((list["openai"].contexts["gpt"], list["groq"].contexts.len()), (400_000, 0));
         let gpt = &list["openai"].prices["gpt"];
         assert_eq!((gpt.input, gpt.output, gpt.cache_read), (2.5, 10.0, Some(1.25)));
@@ -408,7 +470,7 @@ mod tests {
                 { "utc_start": 0, "utc_end": 100, "prompt": "0.1" },
                 { "min_prompt_tokens": 272000, "prompt": "0.000008", "input_cache_read": "0.0000004" },
             ] } });
-        let p = own_price(&openrouter).unwrap();
+        let p = own_price(Kind::Custom, &openrouter).unwrap();
         let long = p.long.as_ref().unwrap();
         assert_eq!((p.input, p.output, p.cache_read), (4.0, 20.0, Some(0.2)));
         assert_eq!(
@@ -416,17 +478,20 @@ mod tests {
             (272_000, 8.0, 20.0, Some(0.4))
         );
         let deepinfra = json!({ "metadata": { "pricing": { "input_tokens": 0.1, "output_tokens": 0.32, "cache_read_tokens": 0.05 } } });
-        let p = own_price(&deepinfra).unwrap();
+        let p = own_price(Kind::Custom, &deepinfra).unwrap();
         assert_eq!((p.input, p.output, p.cache_read), (0.1, 0.32, Some(0.05)));
         let novita = json!({ "pricing": { "prompt": { "price_per_m": 3000, "price_per_m_decimal": "0.3" }, "completion": { "price_per_m_decimal": "1.2" } } });
-        let p = own_price(&novita).unwrap();
+        let p = own_price(Kind::Custom, &novita).unwrap();
         assert_eq!((p.input, p.output, p.cache_read), (0.3, 1.2, None));
+        let together = json!({ "pricing": { "input": 1.2, "output": 4, "hourly": 0 } });
+        let p = own_price(Kind::Together, &together).unwrap();
+        assert_eq!((p.input, p.output), (1.2, 4.0));
         for none in [
             json!({}),
             json!({ "pricing": { "prompt": "-1", "completion": "-1" } }),
             json!({ "metadata": null, "pricing": { "input": 3 } }),
         ] {
-            assert_eq!(own_price(&none), None);
+            assert_eq!(own_price(Kind::Custom, &none), None);
         }
     }
 
@@ -436,5 +501,16 @@ mod tests {
         assert_eq!(list_name(Kind::Custom, "http://10.0.0.5:11434/v1"), None);
         assert_eq!(list_name(Kind::Custom, "https://api.groq.com.example.com/v1"), None);
         assert_eq!(list_name(Kind::OpenRouter, "https://openrouter.ai/api/v1"), None);
+    }
+
+    #[test]
+    fn finds_how_much_ollama_gives_a_model() {
+        let loaded = json!({ "models": [{ "name": "a", "context_length": 4096 }] });
+        let about =
+            json!({ "parameters": "top_k   20\nnum_ctx   8192", "model_info": { "qwen.context_length": 262144 } });
+        assert_eq!(ollama_context("a", &loaded, &about), Some(4096));
+        assert_eq!(ollama_context("b", &loaded, &about), Some(8192));
+        assert_eq!(ollama_context("b", &loaded, &json!({ "model_info": about["model_info"] })), Some(262_144));
+        assert_eq!(ollama_context("b", &Value::Null, &Value::Null), None);
     }
 }

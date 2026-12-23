@@ -5,7 +5,7 @@ use crate::{
     error::ApiError,
     keys, mcp, models, people,
     pricing::{self, Price},
-    snapshot::Kind,
+    providers::Kind,
     sso,
     state::AppState,
     stats,
@@ -97,6 +97,8 @@ struct ProviderView {
     base_url: String,
     enabled: bool,
     forward_headers: Vec<String>,
+    /// Named by hand. Empty when the provider is asked.
+    models: Vec<String>,
     keys: Value,
     model_count: i64,
     /// Any listed model, for the examples in the UI.
@@ -104,7 +106,7 @@ struct ProviderView {
     created_at: DateTime<Utc>,
 }
 
-const PROVIDER_SELECT: &str = "select p.id, p.org_id, p.name, p.kind, p.base_url, p.enabled, p.forward_headers, p.created_at,
+const PROVIDER_SELECT: &str = "select p.id, p.org_id, p.name, p.kind, p.base_url, p.enabled, p.forward_headers, p.models, p.created_at,
     (select coalesce(jsonb_agg(jsonb_build_object('id', k.id, 'hint', k.key_hint, 'weight', k.weight) order by k.created_at, k.id), '[]')
      from provider_keys k where k.provider_id = p.id) as keys,
     (select count(*) from provider_models m where m.provider_id = p.id and m.listed) as model_count,
@@ -145,6 +147,22 @@ fn check_keys(keys: &[KeyEdit]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn check_models(kind: Kind, names: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        if n.len() > 500 {
+            return Err(ApiError::Invalid("That model name is too long".into()));
+        }
+        if !out.iter().any(|o| o == n) {
+            out.push(n.into());
+        }
+    }
+    if kind == Kind::Azure && out.is_empty() {
+        return Err(ApiError::Invalid("Enter your deployments, as Azure does not list them".into()));
+    }
+    Ok(out)
 }
 
 /// Makes the provider's keys match the list exactly.
@@ -195,6 +213,8 @@ struct NewProvider {
     #[serde(default)]
     keys: Vec<KeyEdit>,
     #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
     forward_headers: Vec<String>,
     #[serde(default)]
     acknowledge_sensitive: bool,
@@ -209,8 +229,9 @@ async fn create_provider(
     let kind = Kind::parse(&req.kind).ok_or_else(|| ApiError::Invalid("Unknown provider type".into()))?;
     let base_url = match (req.base_url.trim(), kind.default_url()) {
         ("", Some(url)) => url.into(),
-        (url, _) => check_url(url)?,
+        (url, _) => kind.tidy_url(check_url(url)?),
     };
+    let named = check_models(kind, &req.models)?;
     let headers = check_headers(&req.forward_headers, &[], req.acknowledge_sensitive)?;
     if req.keys.iter().any(|k| k.id.is_some()) {
         return Err(ApiError::Invalid("A new provider cannot use another provider's key".into()));
@@ -219,7 +240,8 @@ async fn create_provider(
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "insert into providers (id, org_id, name, kind, base_url, forward_headers) values ($1, $2, $3, $4, $5, $6)",
+        "insert into providers (id, org_id, name, kind, base_url, forward_headers, models)
+         values ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(id)
     .bind(req.org_id)
@@ -227,6 +249,7 @@ async fn create_provider(
     .bind(&req.kind)
     .bind(&base_url)
     .bind(&headers)
+    .bind(&named)
     .execute(&mut *tx)
     .await?;
     save_keys(&mut tx, &state, id, &req.keys).await?;
@@ -245,6 +268,7 @@ struct EditProvider {
     base_url: Option<String>,
     /// The full list; stored keys left out of it are deleted. Missing changes nothing.
     keys: Option<Vec<KeyEdit>>,
+    models: Option<Vec<String>>,
     enabled: Option<bool>,
     forward_headers: Option<Vec<String>>,
     #[serde(default)]
@@ -259,7 +283,9 @@ async fn update_provider(
 ) -> Result<Json<ProviderView>> {
     let current = provider(&state, id).await?;
     let name = req.name.as_deref().map(provider_name).transpose()?;
-    let base_url = req.base_url.as_deref().map(check_url).transpose()?;
+    let kind = Kind::parse(&current.kind).ok_or_else(|| ApiError::Invalid("Unknown provider type".into()))?;
+    let base_url = req.base_url.as_deref().map(check_url).transpose()?.map(|u| kind.tidy_url(u));
+    let named = req.models.as_deref().map(|m| check_models(kind, m)).transpose()?;
     let headers = req
         .forward_headers
         .map(|h| check_headers(&h, &current.forward_headers, req.acknowledge_sensitive))
@@ -270,6 +296,7 @@ async fn update_provider(
         ("name", name.as_ref().map(|v| json!(v))),
         ("base_url", base_url.as_ref().map(|v| json!(v))),
         ("enabled", req.enabled.map(|v| json!(v))),
+        ("models", named.as_ref().filter(|v| **v != current.models).map(|v| json!(v))),
         ("forward_headers", headers.as_ref().map(|v| json!(v))),
         // Which keys were added stays out of the audit log; that they changed does not.
         (
@@ -286,13 +313,15 @@ async fn update_provider(
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "update providers set name = coalesce($2, name), base_url = coalesce($3, base_url),
-         enabled = coalesce($4, enabled), forward_headers = coalesce($5, forward_headers) where id = $1",
+         enabled = coalesce($4, enabled), forward_headers = coalesce($5, forward_headers),
+         models = coalesce($6, models) where id = $1",
     )
     .bind(id)
     .bind(name)
     .bind(base_url)
     .bind(req.enabled)
     .bind(headers)
+    .bind(&named)
     .execute(&mut *tx)
     .await?;
     if let Some(keys) = &req.keys {
@@ -300,6 +329,11 @@ async fn update_provider(
     }
     audit(&mut tx, &actor.user, None, "provider.update", &current.name, details).await?;
     tx.commit().await?;
+    if named.is_some_and(|n| n != current.models)
+        && let Err(e) = models::sync(&state, id, false).await
+    {
+        tracing::info!("could not refresh the models of provider {}: {e:#}", current.name);
+    }
     saved(&state).await;
     Ok(Json(provider(&state, id).await?))
 }

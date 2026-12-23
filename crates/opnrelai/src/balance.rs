@@ -98,7 +98,7 @@ fn shuffle<T>(items: &[T], weight: impl Fn(&T) -> i32) -> Vec<&T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{Kind, Target};
+    use crate::{providers::Kind, snapshot::Target};
 
     fn target(name: &str, keys: usize, weight: i32) -> Target {
         let keys = (0..keys)

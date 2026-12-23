@@ -69,7 +69,9 @@ export type SsoResult = {
 };
 export type CustomRole = { id: string; name: string; permissions: Perm[]; people: number };
 export type AuditEntry = { id: string; ts: string; actor: string; action: string; target: string; details: Record<string, unknown>; install: boolean };
-export type Kind = 'openai' | 'anthropic' | 'openrouter' | 'custom';
+export type Kind =
+	| 'openai' | 'anthropic' | 'gemini' | 'azure' | 'bedrock' | 'openrouter' | 'groq' | 'mistral'
+	| 'deepseek' | 'xai' | 'together' | 'fireworks' | 'deepinfra' | 'cerebras' | 'ollama' | 'custom';
 export type Provider = {
 	id: string;
 	org_id: string | null;
@@ -78,6 +80,8 @@ export type Provider = {
 	base_url: string;
 	enabled: boolean;
 	forward_headers: string[];
+	/** Named by hand. Empty when the provider is asked. */
+	models: string[];
 	keys: { id: string; hint: string; weight: number }[];
 	model_count: number;
 	example_model: string | null;

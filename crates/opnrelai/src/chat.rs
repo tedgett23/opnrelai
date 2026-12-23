@@ -10,8 +10,9 @@ use crate::{
         self, Auth, Object, SEPARATOR,
         serve::{Running, Visit},
     },
+    providers::Kind,
     relay,
-    snapshot::{Api, Kind, Snapshot, VirtualKey},
+    snapshot::{Api, Snapshot, VirtualKey},
     sse,
     state::AppState,
 };
@@ -792,9 +793,8 @@ fn fit_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
 /// Whether everything that may answer is a Claude model, which only caches what it is told to.
 fn caches(snap: &Snapshot, key: &VirtualKey, model: &str) -> bool {
     let claude = |kind: Kind, model: &str| match kind {
-        Kind::Anthropic => true,
         Kind::OpenRouter => model.starts_with("anthropic/"),
-        _ => false,
+        _ => kind.is_claude(model),
     };
     snap.resolve(key.org_id, &key.access, model)
         .is_ok_and(|r| r.tiers.iter().flatten().all(|t| claude(t.provider.kind, &t.model)))
@@ -832,8 +832,8 @@ fn for_model(messages: &[Value], model: &str, system: String, cache: bool) -> Ve
                         let valid = serde_json::from_str::<Map<String, Value>>(text).is_ok();
                         let function = json!({ "name": c["name"], "arguments": if valid { text } else { "{}" } });
                         let mut out = json!({ "id": c["id"], "type": "function", "function": function });
-                        // Gemini needs its signature back.
-                        if let Some(x) = c.get("extra_content") {
+                        // Gemini needs its signature back, and others may refuse it.
+                        if let Some(x) = c.get("extra_content").filter(|_| m["model"] == model) {
                             out["extra_content"] = x.clone();
                         }
                         out

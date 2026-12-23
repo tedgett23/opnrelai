@@ -76,7 +76,7 @@
 {:else}
 	<div class="panel p-10 text-center">
 		<p class="font-medium">No providers yet</p>
-		<p class="mt-1 text-muted">Add OpenAI, Anthropic, OpenRouter, or any endpoint that speaks the OpenAI API.</p>
+		<p class="mt-1 text-muted">Add OpenAI, Anthropic, Google, Ollama and others, or any endpoint that speaks the OpenAI API.</p>
 	</div>
 {/if}
 

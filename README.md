@@ -2,7 +2,7 @@
 
 A self-hosted AI gateway: one endpoint, compatible with OpenAI and Anthropic clients, in front of your model providers. Apache 2.0, with no paid tier.
 
-**Status: early development.** Working today: OpenAI, Anthropic, OpenRouter and custom OpenAI-compatible providers, streaming, routes with fallbacks, virtual keys, costs, request logs with a conversation view, a dashboard, a chat page, organizations, teams, roles, budgets and rate limits, an audit log, an MCP gateway, single sign-on with OpenID Connect, and running several nodes. The database schema may change without a migration path until the first release.
+**Status: early development.** Working today: 15 types of provider and any other OpenAI-compatible endpoint, streaming, routes with fallbacks, virtual keys, costs, request logs with a conversation view, a dashboard, a chat page, organizations, teams, roles, budgets and rate limits, an audit log, an MCP gateway, single sign-on with OpenID Connect, and running several nodes. The database schema may change without a migration path until the first release.
 
 ## Run it
 
@@ -39,6 +39,15 @@ export ANTHROPIC_BASE_URL=http://localhost:8080
 export ANTHROPIC_AUTH_TOKEN=sk-opn-...
 ```
 
+### Providers
+
+OpenAI, Anthropic, Google Gemini, Azure, Amazon Bedrock, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together AI, Fireworks AI, DeepInfra, Cerebras and Ollama. Anything else that speaks the OpenAI API can be added as *Custom*. All of them work with OpenAI and Anthropic clients.
+
+- **Azure** does not list what you deployed, so you name your deployments. One whose name starts with `claude` is sent to Azure's Claude endpoint, so keep that name.
+- **Amazon Bedrock** needs a Bedrock API key; other AWS credentials do not work. It uses the `bedrock-mantle` endpoint, which has fewer models than Bedrock as a whole.
+- **Gemini** wants its tool calls sent back with a signature. Clients that drop it still work, with a stand-in that Google says can make replies worse.
+- **Ollama** is asked once a day how much each model can read. For a model that is not loaded at that moment, this can be more than your server really gives it.
+
 ### Chat
 
 Everyone in an organization can chat at `/chat`, without a key, with the models and MCP tools they have access to. Their limits apply, and requests are logged under the name *Chat*, counted to the person and the organization but not to a team.
@@ -46,7 +55,7 @@ Everyone in an organization can chat at `/chat`, without a key, with the models 
 - **Tools** are switched on per server. Ones that say they only read run by themselves. Others ask first, each time or once per chat.
 - **History** is private: nobody else can open it in OpnRelAI, administrators included. It is stored unencrypted in Postgres until it is deleted.
 - **Temporary chats** are not stored. If saving content is on, their messages are still in the request logs, like those of any other request.
-- **Context** is shown as a share when the provider or LiteLLM's list says how much a model can read, and as a number of tokens otherwise, as for Ollama.
+- **Context** is shown as a share when the provider or LiteLLM's list says how much a model can read, and as a number of tokens otherwise.
 
 ### Logs and costs
 

@@ -429,7 +429,9 @@ pub fn chat_response_to_messages(res: &Value, model: &str) -> Value {
 /// The readable part of a provider's error body, whichever shape it has.
 pub fn error_message(body: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(body).ok()?;
-    let e = v.get("error").unwrap_or(&v);
+    // Google wraps it in a list.
+    let v = v.get(0).unwrap_or(&v);
+    let e = v.get("error").unwrap_or(v);
     [&e["message"], e, &v["message"], &v["detail"]].into_iter().find_map(Value::as_str).map(Into::into)
 }
 
@@ -685,11 +687,7 @@ impl Stream for ChatToMessages {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        pricing::known,
-        record,
-        snapshot::{Api, Kind},
-    };
+    use crate::{pricing::known, providers::Kind, record, snapshot::Api};
 
     fn run(mut s: impl Stream, events: &[Value]) -> Vec<u8> {
         let mut out = Vec::new();

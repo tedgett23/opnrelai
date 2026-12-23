@@ -1,5 +1,5 @@
 //! What a request costs, and what we know about each provider's models.
-use crate::snapshot::Kind;
+use crate::providers::Kind;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::LazyLock};
 
@@ -118,8 +118,19 @@ pub fn known(kind: Kind, model: &str) -> Option<&'static Model> {
     match kind {
         Kind::OpenAi => CATALOG.openai.get(model),
         Kind::Anthropic => CATALOG.anthropic.get(model),
-        // OpenRouter publishes its own prices, and a custom endpoint may be anything.
-        Kind::OpenRouter | Kind::Custom => None,
+        // The others charge their own prices.
+        _ => None,
+    }
+}
+
+/// What a model accepts, which does not depend on who runs it.
+pub fn traits(kind: Kind, model: &str) -> Option<&'static Model> {
+    match kind {
+        Kind::Azure | Kind::Bedrock => {
+            let name = model.strip_prefix("anthropic.").or(model.strip_prefix("openai.")).unwrap_or(model);
+            known(if kind.is_claude(model) { Kind::Anthropic } else { Kind::OpenAi }, name)
+        }
+        _ => known(kind, model),
     }
 }
 

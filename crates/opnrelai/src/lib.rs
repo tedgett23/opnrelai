@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod models;
 pub mod people;
 pub mod pricing;
+pub mod providers;
 pub mod record;
 pub mod relay;
 pub mod snapshot;

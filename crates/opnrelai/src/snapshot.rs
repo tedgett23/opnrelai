@@ -4,6 +4,7 @@ use crate::{
     limits::{Limit, LimitRow, Metric},
     mcp::{Server, ServerRow, ToolRow},
     pricing::{self, Price},
+    providers::Kind,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -55,61 +56,8 @@ impl Api {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    OpenAi,
-    Anthropic,
-    OpenRouter,
-    Custom,
-}
-
-impl Kind {
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "openai" => Self::OpenAi,
-            "anthropic" => Self::Anthropic,
-            "openrouter" => Self::OpenRouter,
-            "custom" => Self::Custom,
-            _ => return None,
-        })
-    }
-
-    pub fn default_url(self) -> Option<&'static str> {
-        match self {
-            Self::OpenAi => Some("https://api.openai.com/v1"),
-            Self::Anthropic => Some("https://api.anthropic.com/v1"),
-            Self::OpenRouter => Some("https://openrouter.ai/api/v1"),
-            Self::Custom => None,
-        }
-    }
-
-    /// Which of the provider's endpoints answers a request made to ours. None if nothing can.
-    pub fn serves(self, api: Api) -> Option<Api> {
-        match (self, api) {
-            (Self::Anthropic, Api::Chat) => Some(Api::Messages),
-            (Self::Anthropic, a) => a.is_anthropic().then_some(a),
-            (Self::OpenRouter, Api::CountTokens) => None,
-            (Self::OpenRouter, a) => Some(a),
-            (_, Api::Messages) => Some(Api::Chat),
-            (_, Api::CountTokens) => None,
-            (_, a) => Some(a),
-        }
-    }
-
-    /// The header a provider key goes in, and its value.
-    pub fn credential(self, key: &[u8]) -> Result<(HeaderName, HeaderValue)> {
-        let (name, mut value) = match self {
-            Self::Anthropic => (HeaderName::from_static("x-api-key"), HeaderValue::from_bytes(key)?),
-            _ => (http::header::AUTHORIZATION, HeaderValue::from_bytes(&[b"Bearer ", key].concat())?),
-        };
-        value.set_sensitive(true);
-        Ok((name, value))
-    }
-}
-
 pub struct ProviderKey {
     pub id: Uuid,
-    /// Ready to send in the header `Kind::credential` names.
     pub secret: HeaderValue,
     pub weight: i32,
 }
@@ -448,8 +396,11 @@ impl Snapshot {
             let Some(kind) = Kind::parse(&row.kind) else { continue };
             let mut keys = Vec::new();
             for k in provider_keys.remove(&row.id).unwrap_or_default() {
-                match vault.unseal(&k.key_enc, k.id.as_bytes()).and_then(|s| kind.credential(&s)) {
-                    Ok((_, secret)) => keys.push(Arc::new(ProviderKey { id: k.id, secret, weight: k.weight })),
+                match vault.unseal(&k.key_enc, k.id.as_bytes()).and_then(|s| Ok(HeaderValue::from_bytes(&s)?)) {
+                    Ok(mut secret) => {
+                        secret.set_sensitive(true);
+                        keys.push(Arc::new(ProviderKey { id: k.id, secret, weight: k.weight }));
+                    }
                     Err(e) => tracing::error!("skipping a key of provider {}: {e:#}", row.name),
                 }
             }

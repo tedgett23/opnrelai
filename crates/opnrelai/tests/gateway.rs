@@ -337,6 +337,97 @@ async fn translates_between_openai_and_anthropic() {
 }
 
 #[tokio::test]
+async fn knows_how_providers_differ() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    // Says which endpoint was called, and with what.
+    let echo = |path: &str, headers: &HeaderMap, body: Value| {
+        let key = ["authorization", "x-api-key"].iter().find_map(|h| headers.get(*h)).unwrap().to_str().unwrap();
+        let said = json!({ "path": path, "key": key, "body": body }).to_string();
+        if path.ends_with("/messages") {
+            let content = json!([{ "type": "text", "text": said }]);
+            return Json(json!({ "id": "m", "content": content, "stop_reason": "end_turn" })).into_response();
+        }
+        Json(json!({ "id": "c", "choices": [{ "index": 0, "message": { "role": "assistant", "content": said } }] }))
+            .into_response()
+    };
+    let url = provider(echo).await;
+    let root = url.trim_end_matches("/v1");
+    n.named_provider("aws", "bedrock", &url, &["k"]).await;
+    n.named_provider("mistral", "mistral", &url, &["k"]).await;
+    n.named_provider("gemini", "gemini", &url, &["k"]).await;
+    let (_, key) = n.add_key().await;
+    let auth = format!("Bearer {key}");
+    let ask = async |model: &str, extra: Value| -> Value {
+        let mut body = json!({ "model": model, "messages": [{ "role": "user", "content": "Hi" }] });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let (status, body) = n.post("/chat/completions", &[("authorization", &auth)], body).await;
+        assert_eq!(status, 200, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        serde_json::from_str(body["choices"][0]["message"]["content"].as_str().unwrap()).unwrap()
+    };
+    for (model, path) in [
+        ("aws/anthropic.claude-opus-5", "/anthropic/v1/messages"),
+        ("aws/openai.gpt-6-astra", "/openai/v1/chat/completions"),
+        ("aws/openai.gpt-oss-120b", "/v1/chat/completions"),
+    ] {
+        let got = ask(model, json!({})).await;
+        assert_eq!((&got["path"], &got["key"]), (&json!(path), &json!("Bearer k")));
+    }
+    let got = ask("mistral/x", json!({ "stream_options": {}, "max_completion_tokens": 5 })).await;
+    assert_eq!((&got["body"]["max_tokens"], &got["body"]["stream_options"]), (&json!(5), &Value::Null));
+    let call = json!({ "id": "a", "type": "function", "function": { "name": "f", "arguments": "{}" } });
+    let messages = json!([{ "role": "assistant", "tool_calls": [call] }]);
+    let got = ask("gemini/x", json!({ "messages": messages })).await;
+    assert!(got["body"]["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"].is_string());
+
+    // Azure cannot say what was deployed there, so it has to be named.
+    let mut azure = json!({ "name": "azure", "kind": "azure", "base_url": root, "keys": [{ "key": "k" }] });
+    assert_eq!(n.api("POST", "/providers", azure.clone()).await.0, 400);
+    azure["models"] = json!(["mine", " claude-opus-5 ", "mine", ""]);
+    let (_, res) = n.api("POST", "/providers", azure).await;
+    assert_eq!((&res["provider"]["model_count"], &res["warning"]), (&json!(2), &Value::Null));
+    assert_eq!(res["provider"]["base_url"], format!("{root}/openai/v1"));
+    assert_eq!(ask("azure/mine", json!({})).await["path"], "/openai/v1/chat/completions");
+    let got = ask("azure/claude-opus-5", json!({})).await;
+    assert_eq!((&got["path"], &got["key"]), (&json!("/anthropic/v1/messages"), &json!("k")));
+    let id = res["provider"]["id"].as_str().unwrap();
+    let (_, res) = n.api("PATCH", &format!("/providers/{id}"), json!({ "models": ["other"] })).await;
+    assert_eq!((&res["model_count"], &res["example_model"]), (&json!(1), &json!("other")));
+
+    // Google answers a bad key with a 400, in a list.
+    let google = provider(|_, _, _| {
+        let e = json!([{ "error": { "code": 400, "message": "Please pass a valid API key" } }]);
+        (StatusCode::BAD_REQUEST, Json(e)).into_response()
+    })
+    .await;
+    n.named_provider("google", "gemini", &google, &["revoked"]).await;
+    let (status, body) = n.post("/chat/completions", &[("authorization", &auth)], json!({ "model": "google/x" })).await;
+    assert_eq!((status.as_u16(), body.contains("rejected the API key")), (502, true), "{body}");
+
+    // Ollama is asked how much each model can read.
+    let ollama = |uri: http::Uri, body: Bytes| async move {
+        Json(match uri.path() {
+            "/v1/models" => json!({ "data": [{ "id": "small" }, { "id": "running" }] }),
+            "/api/ps" => json!({ "models": [{ "name": "running", "context_length": 4096 }] }),
+            "/api/show" => {
+                assert!(serde_json::from_slice::<Value>(&body).unwrap()["model"].is_string());
+                json!({ "model_info": { "llama.context_length": 131072 } })
+            }
+            other => panic!("{other}"),
+        })
+    };
+    let ollama = serve(Router::new().fallback(ollama)).await;
+    n.named_provider("ollama", "ollama", &ollama, &[]).await;
+    let (_, options) = n.api("GET", "/chats/options", Value::Null).await;
+    let size =
+        |id: &str| options["models"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap()["context"].clone();
+    assert_eq!((size("ollama/small"), size("ollama/running")), (json!(131_072), json!(4096)));
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn logs_content_only_when_switched_on() {
     let db = Db::new().await;
     let mut n = db.node(KEY_A).await.unwrap();
