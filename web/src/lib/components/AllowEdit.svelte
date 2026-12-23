@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Which models or MCP tools are allowed.
 	import { api } from '#lib/api.ts';
+	import Select from '#lib/components/Select.svelte';
 	import { X } from '@lucide/svelte';
 	let { list = $bindable(), kind, above }: { list: string[] | null; kind: 'models' | 'tools'; above: string } = $props();
 	const TEXT = {
@@ -30,8 +31,7 @@
 	<label class="mt-1.5 flex items-center gap-2"><input type="radio" name="allow-{uid}" checked={list !== null} onchange={() => (list = [])} />Only these</label>
 	{#if list}
 		<div class="mt-2 flex gap-2">
-			<input class="field" aria-label={text.one} placeholder={text.example} list="known-{uid}" autocomplete="off" bind:value={typed} onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
-			<datalist id="known-{uid}">{#each known as m (m)}<option value={m}></option>{/each}</datalist>
+			<Select class="flex-1" free label={text.one} placeholder={text.example} options={known.map((m) => [m, m] as const)} value={typed} onchange={(v) => (typed = v)} onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } }} />
 			<button type="button" class="btn" onclick={add}>Allow</button>
 		</div>
 		<ul class="mt-2 flex flex-wrap gap-1.5">

@@ -4,6 +4,7 @@
 	import favicon from '#lib/assets/favicon.svg';
 	import { api, chooseOrg } from '#lib/api.ts';
 	import * as theme from '#lib/theme.svelte.ts';
+	import Select from '#lib/components/Select.svelte';
 	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogIn, LogOut, MessageCircle, Monitor, Moon, Plug, ScrollText, Settings, ShieldCheck, Server, Split, Sun, UsersRound, Wrench } from '@lucide/svelte';
 	import type { LayoutProps } from './$types';
 	let { children, data }: LayoutProps = $props();
@@ -64,9 +65,7 @@
 		</div>
 		<div class={['flex-1 flex-col md:flex', open ? 'flex' : 'hidden']}>
 			{#if orgs.length > 1}
-				<select class="field mt-2 py-1.5" aria-label="Organization" value={data.me.org?.id} onchange={(e) => change(e.currentTarget.value)}>
-					{#each orgs as o (o.id)}<option value={o.id}>{o.name}</option>{/each}
-				</select>
+				<Select class="mt-2" small label="Organization" options={orgs.map((o) => [o.id, o.name] as const)} value={data.me.org?.id ?? ''} onchange={change} />
 			{/if}
 			<nav class="flex flex-col gap-0.5 pb-5" aria-label="Main">
 				{#each groups as g (g.title)}

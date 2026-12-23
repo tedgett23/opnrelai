@@ -4,6 +4,7 @@
 	import { api, count, duration, keyLabel, message, money, RANGES, shortTime, type Log } from '#lib/api.ts';
 	import LogPanel from '#lib/components/LogPanel.svelte';
 	import Status from '#lib/components/Status.svelte';
+	import Select from '#lib/components/Select.svelte';
 	import { CodeXml, RefreshCw, Search, Wrench } from '@lucide/svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
@@ -81,6 +82,14 @@
 		busy = false;
 	}
 
+	const filters = $derived([
+		{ name: 'key', label: 'Virtual key', options: [['', 'All keys'], ...data.keys.map((k) => [k.id, keyLabel(k, data.keys)] as const)] },
+		{ name: 'team', label: 'Team', options: [['', 'All teams'], ...teams] },
+		{ name: 'user', label: 'Person', options: [['', 'Everyone'], ...owners] },
+		{ name: 'kind', label: 'Kind', options: [['', 'Models and tools'], ['model', 'Model requests'], ['tool', 'Tool calls']] },
+		{ name: 'status', label: 'Result', options: [['', 'All results'], ['ok', 'Succeeded'], ['error', 'Failed']] }
+	] satisfies { name: string; label: string; options: (readonly [string, string])[] }[]);
+
 	const EVERY = 2000, KEEP = 1000;
 	let live = $state(localStorage.getItem('live-logs') === 'on'), lost = $state(false);
 	function toggle() {
@@ -144,32 +153,15 @@
 </header>
 
 <div class="mb-4 flex flex-wrap gap-2">
-	<select class="field w-auto" aria-label="Time range" value={params.get('range') ?? '24h'} onchange={(e) => filter('range', e.currentTarget.value)}>
-		{#each RANGES as [value, text] (value)}<option {value}>{text}</option>{/each}
-	</select>
+	<Select label="Time range" options={RANGES} value={params.get('range') ?? '24h'} onchange={(v) => filter('range', v)} />
 	<label class="relative min-w-48 flex-1">
 		<span class="sr-only">Search models, providers and tools</span>
 		<Search size={14} class="absolute top-1/2 left-3 -translate-y-1/2 text-muted" />
 		<input class="field pl-8" type="search" placeholder="Model, provider or tool" value={params.get('q') ?? ''} oninput={(e) => search(e.currentTarget.value)} />
 	</label>
-	<select class="field w-auto" aria-label="Virtual key" value={params.get('key') ?? ''} onchange={(e) => filter('key', e.currentTarget.value)}>
-		<option value="">All keys</option>
-		{#each data.keys as k (k.id)}<option value={k.id}>{keyLabel(k, data.keys)}</option>{/each}
-	</select>
-	{#each [['team', 'All teams', teams], ['user', 'Everyone', owners]] as const as [name, all, list] (name)}
-		{#if list.length}
-			<select class="field w-auto" aria-label={name === 'team' ? 'Team' : 'Person'} value={params.get(name) ?? ''} onchange={(e) => filter(name, e.currentTarget.value)}>
-				<option value="">{all}</option>
-				{#each list as [id, text] (id)}<option value={id}>{text}</option>{/each}
-			</select>
-		{/if}
+	{#each filters as f (f.name)}
+		{#if f.options.length > 1}<Select class="max-w-56" label={f.label} options={f.options} value={params.get(f.name) ?? ''} onchange={(v) => filter(f.name, v)} />{/if}
 	{/each}
-	<select class="field w-auto" aria-label="Kind" value={params.get('kind') ?? ''} onchange={(e) => filter('kind', e.currentTarget.value)}>
-		<option value="">Models and tools</option><option value="model">Model requests</option><option value="tool">Tool calls</option>
-	</select>
-	<select class="field w-auto" aria-label="Result" value={params.get('status') ?? ''} onchange={(e) => filter('status', e.currentTarget.value)}>
-		<option value="">All results</option><option value="ok">Succeeded</option><option value="error">Failed</option>
-	</select>
 </div>
 
 {#if !data.settings.log_content}

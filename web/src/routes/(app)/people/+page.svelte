@@ -6,6 +6,7 @@
 	import InviteLink from '#lib/components/InviteLink.svelte';
 	import LimitUse from '#lib/components/LimitUse.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import Select from '#lib/components/Select.svelte';
 	import { Link, Pencil, Plus, Trash2 } from '@lucide/svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
@@ -16,7 +17,7 @@
 	let editing = $state<Person | null>(null), removing = $state<Person | null>(null);
 
 	/** One list for the built-in roles and the custom ones, which add to being a member. */
-	const roles = $derived([['member', 'Member'], ...data.roles.map((r) => [r.id, r.name]), ['admin', 'Organization admin']]);
+	const roles = $derived<(readonly [string, string])[]>([['member', 'Member'], ...data.roles.map((r) => [r.id, r.name] as const), ['admin', 'Organization admin']]);
 	const roleOf = (p: Person) => (p.role === 'admin' ? 'admin' : (p.role_id ?? 'member'));
 	const body = (value: string) => (value === 'admin' || value === 'member' ? { role: value } : { role: 'member', role_id: value });
 
@@ -66,7 +67,7 @@
 					<td><span class="font-medium">{p.name || p.email}</span>{#if p.name}<span class="block text-xs text-muted">{p.email}</span>{/if}{#if p.disabled}<span class="block text-xs text-danger">Account disabled</span>{:else if p.pending}<span class="block text-xs text-warn">Has not signed in yet</span>{/if}</td>
 					<td>
 						{#if data.me.can('people')}
-							<select class="field w-auto py-1" aria-label="Role of {p.email}" value={roleOf(p)} onchange={(e) => { const value = e.currentTarget.value; run(() => api(`/members/${p.user_id}`, 'PATCH', body(value))); }}>{#each roles as [value, text] (value)}<option {value}>{text}</option>{/each}</select>
+							<Select class="w-fit" small label="Role of {p.email}" options={roles} value={roleOf(p)} onchange={(v) => run(() => api(`/members/${p.user_id}`, 'PATCH', body(v)))} />
 						{:else}{roles.find(([v]) => v === roleOf(p))?.[1]}{/if}
 						{#if p.sso}<span class="mt-1 block text-xs text-muted">From {p.sso}</span>{/if}
 					</td>
@@ -90,7 +91,7 @@
 		<form onsubmit={add} class="space-y-4">
 			<div><label class="label" for="m-email">Email</label><input id="m-email" class="field" type="email" required autocomplete="off" bind:value={email} /></div>
 			<div><label class="label" for="m-name">Name</label><input id="m-name" class="field" maxlength="100" autocomplete="off" bind:value={name} /></div>
-			<div><label class="label" for="m-role">Role</label><select id="m-role" class="field" bind:value={role}>{#each roles as [value, text] (value)}<option {value}>{text}</option>{/each}</select></div>
+			<div><label class="label" for="m-role">Role</label><Select id="m-role" options={roles} value={role} onchange={(v) => (role = v)} /></div>
 			<p class="hint">No email is sent. You get a link to pass on yourself.</p>
 			{#if error}<p class="text-danger" role="alert">{error}</p>{/if}
 			<div class="flex justify-end gap-2"><button type="button" class="btn" onclick={() => (adding = false)}>Cancel</button><button class="btn btn-primary" disabled={busy}>Add person</button></div>

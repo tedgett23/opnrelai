@@ -8,6 +8,7 @@
 	import LimitsEdit, { fromRows, type LimitRow } from '#lib/components/LimitsEdit.svelte';
 	import LimitUse from '#lib/components/LimitUse.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import Select from '#lib/components/Select.svelte';
 		import { Eye, Pencil, Plus, Trash2 } from '@lucide/svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
@@ -21,11 +22,11 @@
 	const mine = $derived(data.me.org?.member ?? false);
 	const inTeams = $derived(data.teams.filter((t) => data.status.teams && t.id in data.status.teams));
 	/** Who a new key can belong to: `kind:team`. */
-	const owners = $derived([
-		...(data.me.can('keys') ? [['shared:', 'The organization']] : []),
-		...data.teams.filter((t) => data.me.can('keys') || data.me.runsTeam(t.id)).map((t) => [`shared:${t.id}`, `Team ${t.name}`]),
-		...(mine ? [['personal:', 'Me']] : []),
-		...(mine ? inTeams.map((t) => [`personal:${t.id}`, `Me, in team ${t.name}`]) : [])
+	const owners = $derived<(readonly [string, string])[]>([
+		...(data.me.can('keys') ? [['shared:', 'The organization'] as const] : []),
+		...data.teams.filter((t) => data.me.can('keys') || data.me.runsTeam(t.id)).map((t) => [`shared:${t.id}`, `Team ${t.name}`] as const),
+		...(mine ? [['personal:', 'Me'] as const] : []),
+		...(mine ? inTeams.map((t) => [`personal:${t.id}`, `Me, in team ${t.name}`] as const) : [])
 	]);
 	const expired = (k: Key) => k.expires_at !== null && new Date(k.expires_at) <= new Date();
 	const canLimit = (k: Key) => data.me.can('limits') || data.me.runsTeam(k.team_id);
@@ -120,7 +121,7 @@
 				<div><label class="label" for="k-name">Name</label><input id="k-name" class="field" required maxlength="100" placeholder="support-bot" bind:value={name} /></div>
 				{#if owners.length > 1}
 					<div><label class="label" for="k-owner">Belongs to</label>
-						<select id="k-owner" class="field" bind:value={owner}>{#each owners as [value, text] (value)}<option {value}>{text}</option>{/each}</select>
+						<Select id="k-owner" options={owners} value={owner} onchange={(v) => (owner = v)} />
 						{#if owner.startsWith('personal')}<p class="hint">Personal keys stop working when their owner leaves.</p>{/if}
 					</div>
 				{/if}

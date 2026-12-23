@@ -10,9 +10,10 @@
 </script>
 
 <script lang="ts">
+	import Select from '#lib/components/Select.svelte';
 	import { Plus, X } from '@lucide/svelte';
 	let { rows = $bindable() }: { rows: LimitRow[] } = $props();
-	const PERIODS = ['minute', 'hour', 'day', 'week', 'month'] as const;
+	const PERIODS = (['minute', 'hour', 'day', 'week', 'month'] as const).map((p) => [p, `per ${p}`] as const);
 	const METRICS = [['cost', 'US dollars'], ['tokens', 'Tokens'], ['requests', 'Requests'], ['tool_calls', 'Tool calls']] as const;
 </script>
 
@@ -21,9 +22,9 @@
 	<div class="space-y-2">
 		{#each rows as r, i (r.n)}
 			<div class="flex flex-wrap items-center gap-2">
-				<input class="field w-28" type="number" aria-label="Amount" required min={r.metric === 'cost' ? 0.000001 : 1} step={r.metric === 'cost' ? 'any' : 1} bind:value={r.value} />
-				<select class="field w-auto" aria-label="Unit" bind:value={r.metric}>{#each METRICS as [v, t] (v)}<option value={v}>{t}</option>{/each}</select>
-				<select class="field w-auto" aria-label="Period" bind:value={r.period}>{#each PERIODS as p (p)}<option value={p}>per {p}</option>{/each}</select>
+				<input class="field min-w-20 flex-1" type="number" aria-label="Amount" required min={r.metric === 'cost' ? 0.000001 : 1} step={r.metric === 'cost' ? 'any' : 1} bind:value={r.value} />
+				<Select label="Unit" options={METRICS} value={r.metric} onchange={(v) => (r.metric = v)} />
+				<Select label="Period" options={PERIODS} value={r.period} onchange={(v) => (r.period = v)} />
 				<label class="flex items-center gap-1.5 text-muted"><input type="checkbox" bind:checked={r.strict} />Strict</label>
 				<button type="button" class="icon-btn ml-auto" aria-label="Remove limit" onclick={() => rows.splice(i, 1)}><X size={16} /></button>
 			</div>

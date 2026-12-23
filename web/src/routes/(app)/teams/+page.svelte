@@ -5,6 +5,7 @@
 	import Confirm from '#lib/components/Confirm.svelte';
 	import LimitUse from '#lib/components/LimitUse.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import Select from '#lib/components/Select.svelte';
 	import { Pencil, Plus, Trash2, UsersRound, X } from '@lucide/svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
@@ -97,16 +98,13 @@
 			{#each members.members as m (m.user_id)}
 				<li class="flex items-center gap-2 py-2">
 					<span class="min-w-0 flex-1 truncate">{m.name}{#if m.sso}<span class="block text-xs text-muted">From {m.sso}</span>{/if}</span>
-					<select class="field w-auto py-1" aria-label="Role of {m.name}" value={m.role} onchange={(e) => member(m.user_id, e.currentTarget.value)}><option value="member">Member</option><option value="admin">Team admin</option></select>
+					<Select small label="Role of {m.name}" options={[['member', 'Member'], ['admin', 'Team admin']]} value={m.role} onchange={(v) => member(m.user_id, v)} />
 					<button class="icon-btn" aria-label="Remove {m.name}" title="Remove" onclick={() => member(m.user_id, null)}><X size={16} /></button>
 				</li>
 			{:else}<li class="py-2 text-muted">Nobody yet.</li>{/each}
 		</ul>
 		{#if others.length}
-			<select class="field mt-3" aria-label="Add someone" bind:value={adding} onchange={() => adding && member(adding, 'member')}>
-				<option value="">Add someone…</option>
-				{#each others as p (p.user_id)}<option value={p.user_id}>{p.name ? `${p.name} (${p.email})` : p.email}</option>{/each}
-			</select>
+			<Select class="mt-3" label="Add someone" placeholder="Add someone…" options={others.map((p) => [p.user_id, p.name ? `${p.name} (${p.email})` : p.email] as const)} value={adding} onchange={(v) => ((adding = v), member(v, 'member'))} />
 		{:else}<p class="mt-3 text-muted">Everyone in the organization is in this team.</p>{/if}
 		<p class="hint">Team admins manage the team's people and keys, and can read its logs, including saved conversations. Removing someone deletes their personal keys in this team.{#if members.members.some((m) => m.sso)}{' '}Places from single sign-on follow the person's groups, until you change the role here.{/if}</p>
 		{#if error}<p class="mt-3 text-danger" role="alert">{error}</p>{/if}

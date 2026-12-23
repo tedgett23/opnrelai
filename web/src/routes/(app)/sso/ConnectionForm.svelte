@@ -2,6 +2,7 @@
 	import { api, message, signInWith, type CustomRole, type Sso, type SsoOrg, type SsoResult } from '#lib/api.ts';
 	import Copy from '#lib/components/Copy.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import Select from '#lib/components/Select.svelte';
 	import { ArrowDown, ArrowUp, CircleCheck, Plus, TriangleAlert, X } from '@lucide/svelte';
 	let { connection, tested, orgs, roles, onclose, onsaved }: {
 		connection: Sso | null;
@@ -111,13 +112,9 @@
 				{#each rows as r, i (r.n)}
 					<div class="flex flex-wrap items-center gap-2 rounded-lg border border-line p-2">
 						<input class="field min-w-32 flex-1" aria-label="Group" required placeholder="Group" autocomplete="off" bind:value={r.group} />
-						{#if orgs.length > 1}<select class="field w-auto max-w-44" aria-label="Organization" bind:value={r.org} onchange={() => (r.team = '')}>{#each orgs as o (o.id)}<option value={o.id}>{o.name}</option>{/each}</select>{/if}
-						<select class="field w-auto max-w-56" aria-label="Team" bind:value={r.team} onchange={() => { if (r.role !== 'admin') r.role = 'member'; }}><option value="">No team</option><option value={NAMED}>Named after the group</option>{#each teams(r.org) as t (t.id)}<option value={t.id}>{t.name}</option>{/each}</select>
-						<select class="field w-auto max-w-48" aria-label="Role" bind:value={r.role}>
-							<option value="member">Member</option>
-							{#if !r.team}{#each roles as c (c.id)}<option value={c.id}>{c.name}</option>{/each}{/if}
-							<option value="admin">{r.team ? 'Team admin' : 'Organization admin'}</option>
-						</select>
+						{#if orgs.length > 1}<Select class="max-w-44" label="Organization" options={orgs.map((o) => [o.id, o.name] as const)} value={r.org} onchange={(v) => ((r.org = v), (r.team = ''))} />{/if}
+						<Select class="max-w-56" label="Team" options={[['', 'No team'], [NAMED, 'Named after the group'], ...teams(r.org).map((t) => [t.id, t.name] as const)]} value={r.team} onchange={(v) => { r.team = v; if (r.role !== 'admin') r.role = 'member'; }} />
+						<Select class="max-w-48" label="Role" options={[['member', 'Member'], ...(r.team ? [] : roles.map((c) => [c.id, c.name] as const)), ['admin', r.team ? 'Team admin' : 'Organization admin']]} value={r.role} onchange={(v) => (r.role = v)} />
 						<span class="flex">
 							<button type="button" class="icon-btn" disabled={i === 0} aria-label="Move up" title="Move up" onclick={() => move(i, -1)}><ArrowUp size={16} /></button>
 							<button type="button" class="icon-btn" disabled={i === rows.length - 1} aria-label="Move down" title="Move down" onclick={() => move(i, 1)}><ArrowDown size={16} /></button>

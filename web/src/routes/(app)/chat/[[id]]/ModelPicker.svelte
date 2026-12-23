@@ -40,7 +40,7 @@
 		{#each groups as [title, list] (title)}
 			<p class="px-2.5 pt-2 pb-1 text-xs font-medium text-muted">{title}</p>
 			{#each list as m (m.id)}
-				<button type="button" class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-page" aria-current={m.id === value ? 'true' : undefined} onclick={() => pick(m.id)}>
+				<button type="button" class="option w-full text-left hover:bg-tint" aria-current={m.id === value ? 'true' : undefined} onclick={() => pick(m.id)}>
 					<span class="min-w-0 wrap-anywhere">{m.name}</span>{#if m.id === value}<Check size={15} class="shrink-0 text-accent" />{/if}
 				</button>
 			{/each}

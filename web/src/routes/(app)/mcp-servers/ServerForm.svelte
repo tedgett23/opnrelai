@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { api, message, SENSITIVE, type McpAuth, type McpServer, type OrgRef } from '#lib/api.ts';
 	import Modal from '#lib/components/Modal.svelte';
+	import OrgSelect from '#lib/components/OrgSelect.svelte';
 	import { Plus, TriangleAlert, X } from '@lucide/svelte';
 	let { server, orgs, onclose, onsaved }: {
 		orgs: OrgRef[];
@@ -67,7 +68,7 @@
 		</div>
 		<div><label class="label" for="s-url">Address</label><input id="s-url" class="field" type="url" required placeholder="https://example.com/mcp" aria-describedby="s-url-hint" bind:value={url} /><p class="hint" id="s-url-hint">The server must use streamable HTTP. Every MCP version since 2025-03-26 works.</p></div>
 		{#if !start && orgs.length > 1}
-			<div><label class="label" for="s-org">Used by</label><select id="s-org" class="field" bind:value={orgId}><option value={null}>Every organization</option>{#each orgs as o (o.id)}<option value={o.id}>Only {o.name}</option>{/each}</select></div>
+			<div><label class="label" for="s-org">Used by</label><OrgSelect id="s-org" {orgs} value={orgId} onchange={(v) => (orgId = v)} /></div>
 		{/if}
 		<fieldset class="grid gap-2 sm:grid-cols-2">
 			<legend class="label">Sign-in</legend>

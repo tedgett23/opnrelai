@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { api, message, share, type Model, type OrgRef, type Provider, type Route } from '#lib/api.ts';
 	import Modal from '#lib/components/Modal.svelte';
+	import OrgSelect from '#lib/components/OrgSelect.svelte';
+	import Select from '#lib/components/Select.svelte';
 	import { Plus, X } from '@lucide/svelte';
 	let { route, providers: all, orgs, onclose, onsaved }: { route: Route | null; orgs: OrgRef[]; providers: Provider[]; onclose: () => void; onsaved: () => void } = $props();
 
@@ -45,6 +47,11 @@
 	}
 	async function submit(e: SubmitEvent) {
 		e.preventDefault();
+		// The one chosen may belong to another organization than the route does now.
+		if (steps.some((s) => s.rows.some((r) => !providers.some((p) => p.id === r.provider_id)))) {
+			error = 'Choose a provider for each model.';
+			return;
+		}
 		busy = true;
 		error = '';
 		const targets = steps.flatMap((s, tier) => s.rows.map(({ provider_id, model, weight }) => ({ provider_id, model, weight, tier })));
@@ -66,7 +73,7 @@
 			<p class="hint" id="r-hint">Apps ask for this name. If it matches a provider's model, the route wins.</p>
 		</div>
 		{#if !start && orgs.length > 1}
-			<div><label class="label" for="org">Used by</label><select id="org" class="field" bind:value={orgId}><option value={null}>Every organization</option>{#each orgs as o (o.id)}<option value={o.id}>Only {o.name}</option>{/each}</select></div>
+			<div><label class="label" for="org">Used by</label><OrgSelect id="org" {orgs} value={orgId} onchange={(v) => (orgId = v)} /></div>
 		{/if}
 		{#each steps as step, s (step.id)}
 			<fieldset class="rounded-md border border-line p-3">
@@ -74,9 +81,8 @@
 				<div class="space-y-2">
 					{#each step.rows as row, r (row.id)}
 						<div class="flex flex-wrap items-center gap-2">
-							<select class="field w-auto" aria-label="Provider" required bind:value={row.provider_id}>{#each providers as p (p.id)}<option value={p.id}>{p.name}{p.enabled ? '' : ' (off)'}</option>{/each}</select>
-							<input class="field min-w-40 flex-1" aria-label="Model" required placeholder="Model" list="models-{row.id}" autocomplete="off" bind:value={row.model} />
-							<datalist id="models-{row.id}">{#each models[row.provider_id] ?? [] as m (m)}<option value={m}></option>{/each}</datalist>
+							<Select class="max-w-56" label="Provider" placeholder="Choose a provider" options={providers.map((p) => [p.id, p.enabled ? p.name : `${p.name} (off)`] as const)} value={row.provider_id} onchange={(v) => (row.provider_id = v)} />
+							<Select class="min-w-40 flex-1" free required label="Model" placeholder="Model" options={(models[row.provider_id] ?? []).map((m) => [m, m] as const)} value={row.model} onchange={(v) => (row.model = v)} />
 							{#if step.rows.length > 1}
 								<label class="flex items-center gap-1.5 text-muted">Weight<input class="field w-16 px-2" type="number" min="1" max="1000" required bind:value={row.weight} /></label>
 								<span class="w-12 text-right text-muted tabular-nums">{share(row.weight, total(step.rows))}</span>

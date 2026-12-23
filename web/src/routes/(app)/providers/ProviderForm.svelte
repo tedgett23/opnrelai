@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { api, message, SENSITIVE, type Kind, type OrgRef, type Provider } from '#lib/api.ts';
 	import Modal from '#lib/components/Modal.svelte';
-	import SearchSelect from '#lib/components/SearchSelect.svelte';
+	import OrgSelect from '#lib/components/OrgSelect.svelte';
+	import Select from '#lib/components/Select.svelte';
 	import { Plus, TriangleAlert, X } from '@lucide/svelte';
 	let { provider, orgs, onclose, onsaved }: {
 		orgs: OrgRef[];
@@ -88,7 +89,7 @@
 		{#if !start}
 			<div>
 				<label class="label" for="p-kind">Type</label>
-				<SearchSelect id="p-kind" options={KINDS} value={kind} onpick={choose} />
+				<Select id="p-kind" options={KINDS} value={kind} onchange={choose} />
 			</div>
 		{/if}
 		<div>
@@ -117,7 +118,7 @@
 			</div>
 		{/if}
 		{#if !start && orgs.length > 1}
-			<div><label class="label" for="org">Used by</label><select id="org" class="field" bind:value={orgId}><option value={null}>Every organization</option>{#each orgs as o (o.id)}<option value={o.id}>Only {o.name}</option>{/each}</select></div>
+			<div><label class="label" for="org">Used by</label><OrgSelect id="org" {orgs} value={orgId} onchange={(v) => (orgId = v)} /></div>
 		{/if}
 		<fieldset>
 			<legend class="label">API keys</legend>

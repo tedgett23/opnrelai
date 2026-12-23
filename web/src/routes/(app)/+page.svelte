@@ -4,6 +4,7 @@
 	import { count, duration, keyLabel, money, RANGES, type Top } from '#lib/api.ts';
 	import Columns from '#lib/components/Columns.svelte';
 	import Copy from '#lib/components/Copy.svelte';
+	import Select from '#lib/components/Select.svelte';
 	import { Activity, ArrowRight, Check, CircleDollarSign, Layers, Timer } from '@lucide/svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
@@ -42,9 +43,7 @@
 		<p class="mt-1 text-muted">{data.me.org?.name} · Usage and costs</p>
 	</div>
 	{#if ready}
-		<select class="field w-auto" aria-label="Time range" value={data.range} onchange={(e) => goto(`?range=${e.currentTarget.value}`, { reset: false })}>
-			{#each RANGES as [value, text] (value)}<option {value}>{text}</option>{/each}
-		</select>
+		<Select label="Time range" options={RANGES} value={data.range} onchange={(v) => goto(`?range=${v}`, { reset: false })} />
 	{/if}
 </header>
 

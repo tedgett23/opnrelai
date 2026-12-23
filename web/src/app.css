@@ -41,6 +41,7 @@
 
 @layer base {
 	body { @apply bg-page text-ink text-sm antialiased; }
+	* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent; }
 	button:not(:disabled) { cursor: pointer; }
 	:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
@@ -62,6 +63,8 @@
 	.btn-danger { @apply text-danger; }
 	.icon-btn { @apply rounded-lg p-1.5 text-muted hover:bg-page hover:text-ink disabled:opacity-50; }
 	.field { @apply w-full rounded-lg border border-line bg-panel px-3 py-2 placeholder:text-muted; }
+	/* A choice in any of our menus. */
+	.option { @apply flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-1.5; }
 	.label { @apply mb-1.5 block font-medium; }
 	.hint { @apply mt-1 text-xs text-muted; }
 	.panel { @apply rounded-2xl border border-line bg-panel; }
