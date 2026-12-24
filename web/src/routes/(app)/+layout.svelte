@@ -5,7 +5,7 @@
 	import { api, chooseOrg } from '#lib/api.ts';
 	import * as theme from '#lib/theme.svelte.ts';
 	import Select from '#lib/components/Select.svelte';
-	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogIn, LogOut, MessageCircle, Monitor, Moon, Plug, ScrollText, Settings, ShieldCheck, Server, Split, Sun, UsersRound, Wrench } from '@lucide/svelte';
+	import { Menu, X, Building2, ContactRound, History, KeyRound, LayoutDashboard, LogIn, LogOut, MessageCircle, Monitor, Moon, Plug, ScrollText, Settings, ShieldCheck, Server, SlidersHorizontal, Split, Sun, UsersRound, Wrench } from '@lucide/svelte';
 	import { tick } from 'svelte';
 	import type { LayoutProps } from './$types';
 	let { children, data }: LayoutProps = $props();
@@ -49,6 +49,7 @@
 				{ href: '/providers', label: 'Providers', icon: Plug, show: data.me.can('services') },
 				{ href: '/routes', label: 'Routes', icon: Split, show: data.me.can('services') },
 				{ href: '/mcp-servers', label: 'MCP servers', icon: Server, show: data.me.can('services') },
+				{ href: '/policies', label: 'Access policies', icon: SlidersHorizontal, show: data.me.can('limits') },
 				{ href: '/organizations', label: 'Organizations', icon: Building2, show: data.me.isAdmin },
 				{ href: '/sso', label: 'Single sign-on', icon: LogIn, show: data.me.isAdmin },
 				{ href: '/accounts', label: 'Accounts', icon: ShieldCheck, show: data.me.isAdmin }

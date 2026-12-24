@@ -22,7 +22,7 @@
 </script>
 
 <Modal title="Tools of {server.name}" {onclose} wide>
-	<p class="mb-3 text-muted">{#if !server.can_edit}Only a global admin can switch these on and off. {/if}Tools that are off are hidden from everyone. To limit a team, person or key, edit their access instead.</p>
+	<p class="mb-3 text-muted">{#if !server.can_edit}Only a global admin can switch these on and off. {/if}Tools that are off are hidden from everyone. To limit a team or key, use an access policy or the key's own settings.</p>
 	<div class="mb-3 flex gap-2">
 		<input class="field" type="search" aria-label="Search tools" placeholder="Search" bind:value={q} />
 		{#if server.can_edit}

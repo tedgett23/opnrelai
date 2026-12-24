@@ -72,8 +72,7 @@ struct View {
 const SELECT: &str =
     "select s.id, s.owner_id, s.name, s.url, s.auth, s.header_names, s.oauth_enc, s.enabled, s.code_mode, s.forward_headers,
     s.version, s.created_at, t.checked_at, t.error,
-    jsonb_build_object('everyone', s.everyone, 'places', (select coalesce(jsonb_agg(jsonb_build_object(
-        'org_id', g.org_id, 'team_id', g.team_id) order by g.org_id, g.team_id), '[]') from grants g where g.server_id = s.id)) as used_by,
+    jsonb_build_object('everyone', s.everyone, 'orgs', (select coalesce(jsonb_agg(g.org_id order by g.org_id), '[]') from grants g where g.server_id = s.id)) as used_by,
     (select count(*) from mcp_tools x where x.server_id = s.id) as tool_count,
     (select count(*) from mcp_tools x where x.server_id = s.id and x.name = any(s.disabled_tools)) as disabled_count,
     (select count(*) from mcp_tokens x where x.server_id = s.id and not x.broken) as connected
@@ -493,6 +492,7 @@ async fn connections(State(state): State<AppState>, m: Member) -> Result<Json<Ve
             .fetch_all(&state.db)
             .await?;
     let snap = state.snapshot.load();
+    let may = snap.reach(m.org, m.actor.user.id).1;
     let view = |s: &Arc<Server>| {
         let token = tokens.iter().find(|(id, _)| *id == s.id).map(|(_, broken)| *broken);
         Connection {
@@ -505,11 +505,12 @@ async fn connections(State(state): State<AppState>, m: Member) -> Result<Json<Ve
             tools: s
                 .tools
                 .iter()
+                .filter(|t| may.permits(&format!("{}/{}", s.name, t.name)))
                 .map(|t| json!({ "name": t.name, "title": t.title(), "description": t.description() }))
                 .collect(),
         }
     };
-    Ok(Json(snap.mcp_for(&m.who()).map(view).collect()))
+    Ok(Json(snap.mcp_for(m.org).filter(|s| may.reaches(s)).map(view).collect()))
 }
 
 /// Finds a server this person may connect: their own account, or everyone's if they manage it.
@@ -517,8 +518,12 @@ async fn connectable(state: &AppState, m: &Manager, id: Uuid) -> Result<Arc<Serv
     let v = view(state, id).await?;
     let (m, manages) = (&m.0, m.0.need(Perm::Services).is_ok() && m.edits(v.owner_id, &v.used_by));
     let snap = state.snapshot.load();
-    let server =
-        if manages { snap.mcp_server(id).cloned() } else { snap.mcp_for(&m.who()).find(|s| s.id == id).cloned() };
+    let server = if manages {
+        snap.mcp_server(id).cloned()
+    } else {
+        let may = snap.reach(m.org, m.actor.user.id).1;
+        snap.mcp_for(m.org).find(|s| s.id == id && may.reaches(s)).cloned()
+    };
     let server = server.ok_or(ApiError::NotFound)?;
     match server.auth {
         Auth::Personal => Ok(server),

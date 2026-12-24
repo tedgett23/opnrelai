@@ -1,19 +1,20 @@
 <script lang="ts">
 	import { invalidateAll } from '$app/navigation';
-	import { api, day, message, type Key } from '#lib/api.ts';
+	import { allowed, api, day, message, type Key } from '#lib/api.ts';
+	import AccessEdit from '#lib/components/AccessEdit.svelte';
 	import AccessForm from '#lib/components/AccessForm.svelte';
-	import AllowEdit from '#lib/components/AllowEdit.svelte';
 	import Confirm from '#lib/components/Confirm.svelte';
 	import Copy from '#lib/components/Copy.svelte';
 	import LimitsEdit, { fromRows, type LimitRow } from '#lib/components/LimitsEdit.svelte';
 	import LimitUse from '#lib/components/LimitUse.svelte';
 	import Modal from '#lib/components/Modal.svelte';
+	import PaidBy from '#lib/components/PaidBy.svelte';
 	import Select from '#lib/components/Select.svelte';
-		import { Eye, Pencil, Plus, Trash2 } from '@lucide/svelte';
+	import { Eye, Pencil, Plus, Trash2 } from '@lucide/svelte';
 	import type { PageProps } from './$types';
 	let { data }: PageProps = $props();
 
-	let creating = $state(false), name = $state(''), expires = $state(''), owner = $state('');
+	let creating = $state(false), name = $state(''), expires = $state(''), owner = $state(''), payer = $state<string | null>(null);
 	let models = $state<string[] | null>(null), tools = $state<string[] | null>(null), limits = $state<LimitRow[]>([]);
 	let secret = $state(''), error = $state(''), notice = $state(''), busy = $state(false);
 	let removing = $state<Key | null>(null), editing = $state<Key | null>(null);
@@ -25,28 +26,29 @@
 	const owners = $derived<(readonly [string, string])[]>([
 		...(data.me.can('keys') ? [['shared:', 'The organization'] as const] : []),
 		...data.teams.filter((t) => data.me.can('keys') || data.me.runsTeam(t.id)).map((t) => [`shared:${t.id}`, `Team ${t.name}`] as const),
-		...(mine ? [['personal:', 'Me'] as const] : []),
-		...(mine ? inTeams.map((t) => [`personal:${t.id}`, `Me, in team ${t.name}`] as const) : [])
+		...(mine ? [['personal:', 'Me'] as const] : [])
 	]);
+	const personal = $derived(owner.startsWith('personal'));
+	const team = $derived(personal ? payer : owner.split(':')[1] || null);
 	const expired = (k: Key) => k.expires_at !== null && new Date(k.expires_at) <= new Date();
-	const canLimit = (k: Key) => data.me.can('limits') || data.me.runsTeam(k.team_id);
+	const canLimit = (k: Key) => k.user_id === data.status.user?.id || data.me.can('limits') || data.me.runsTeam(k.team_id);
 
 	function open() {
 		name = expires = secret = error = '';
 		models = tools = null;
 		limits = [];
 		owner = owners[0]?.[0] ?? '';
+		payer = inTeams[0]?.id ?? null;
 		creating = true;
 	}
 	async function create(e: SubmitEvent) {
 		e.preventDefault();
 		busy = true;
 		error = '';
-		const [kind, team] = owner.split(':');
 		try {
 			// A chosen day counts until it ends, in the person's own time zone.
 			const expires_at = expires ? new Date(`${expires}T23:59:59`).toISOString() : null;
-			const made = await api<{ key: Key; secret: string }>('/keys', 'POST', { name, expires_at, personal: kind === 'personal', team_id: team || null, models, tools, limits: fromRows(limits) });
+			const made = await api<{ key: Key; secret: string }>('/keys', 'POST', { name, expires_at, personal, team_id: team, models, tools, limits: fromRows(limits) });
 			secret = made.secret;
 			again = made.key.viewable;
 			await invalidateAll();
@@ -88,8 +90,8 @@
 				{#each data.keys as k (k.id)}
 					<tr>
 						<td><span class="font-medium">{k.name}</span><span class="block font-mono text-xs text-muted">{k.key_hint}</span></td>
-						<td>{k.owner ?? (k.team ? `Team ${k.team}` : 'Organization')}{#if k.owner && k.team}<span class="block text-xs text-muted">Team {k.team}</span>{/if}</td>
-						<td class="text-muted">{k.models ? `${k.models.length} model rule${k.models.length === 1 ? '' : 's'}` : 'All models'}<span class="block text-xs">{k.tools ? `${k.tools.length} tool rule${k.tools.length === 1 ? '' : 's'}` : 'All tools'}</span></td>
+						<td>{k.owner ?? (k.team ? `Team ${k.team}` : 'Organization')}{#if k.owner && k.team}<span class="block text-xs text-muted">Paid for by {k.team}</span>{/if}</td>
+						<td class="text-muted">{allowed(k.models, 'models')}<span class="block text-xs">{allowed(k.tools, 'tools')}</span></td>
 						<td><LimitUse limits={k.limits} /></td>
 						<td class="whitespace-nowrap {expired(k) ? 'text-danger' : 'text-muted'}">{k.expires_at ? `${expired(k) ? 'Expired ' : ''}${day(k.expires_at)}` : 'Never'}</td>
 						<td><label class="flex items-center gap-2"><input type="checkbox" checked={k.enabled} onchange={(e) => { const enabled = e.currentTarget.checked; run(() => api(`/keys/${k.id}`, 'PATCH', { enabled })); }} />{k.enabled ? 'On' : 'Off'}</label></td>
@@ -110,8 +112,12 @@
 	</div>
 {/if}
 
+{#if !data.me.can('keys') && inTeams.some((t) => !data.me.runsTeam(t.id))}
+	<p class="hint mt-3">Keys that belong to a team are only shown to its admins. You can create your own, which your team pays for.</p>
+{/if}
+
 {#if creating}
-	<Modal title={!secret ? 'Create key' : again ? 'Your new key' : 'Copy your key now'} onclose={() => (creating = false)}>
+	<Modal title={!secret ? 'Create key' : again ? 'Your new key' : 'Copy your key now'} onclose={() => (creating = false)} wide={!secret}>
 		{#if secret}
 			<p class="mb-3">{again ? 'You can view it again later from the list of keys.' : 'It is not shown again. If you lose it, create a new one.'}</p>
 			<code class="block rounded-md bg-page p-3 text-xs break-all select-all">{secret}</code>
@@ -122,15 +128,15 @@
 				{#if owners.length > 1}
 					<div><label class="label" for="k-owner">Belongs to</label>
 						<Select id="k-owner" options={owners} value={owner} onchange={(v) => (owner = v)} />
-						{#if owner.startsWith('personal')}<p class="hint">Personal keys stop working when their owner leaves.</p>{/if}
+						{#if personal}<p class="hint">Personal keys stop working when their owner leaves.</p>{/if}
 					</div>
 				{/if}
+				{#if personal}<PaidBy teams={inTeams} value={payer} onchange={(t) => (payer = t)} />{/if}
 				<details>
 					<summary class="cursor-pointer font-medium">Expiry, models, tools and limits</summary>
 					<div class="mt-4 space-y-5">
 						<div><label class="label" for="k-exp">Last valid day</label><input id="k-exp" class="field" type="date" aria-describedby="k-exp-hint" bind:value={expires} /><p class="hint" id="k-exp-hint">Leave empty for a key that never expires.</p></div>
-						<AllowEdit kind="models" bind:list={models} above="Everything its owner may use" />
-						<AllowEdit kind="tools" bind:list={tools} above="Everything its owner may use" />
+						<AccessEdit bind:models bind:tools above="Everything its owner may use" of={{ team_id: team, user_id: personal ? data.status.user!.id : null }} />
 						<LimitsEdit bind:rows={limits} />
 					</div>
 				</details>
@@ -148,7 +154,7 @@
 	</Modal>
 {/if}
 {#if editing}
-	<AccessForm title="Edit {editing.name}" path="/keys/{editing.id}" name={editing.name} access={editing} canLimit={canLimit(editing)} above="Everything its owner may use" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
+	<AccessForm title="Edit {editing.name}" path="/keys/{editing.id}" name={editing.name} limits={editing.limits} key={editing} canLimit={canLimit(editing)} payers={editing.user_id === data.status.user?.id ? inTeams : []} onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
 {/if}
 {#if removing}
 	<Confirm title="Delete {removing.name}?" text="Apps using this key lose access right away. To pause it instead, switch it off." action="Delete key" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />

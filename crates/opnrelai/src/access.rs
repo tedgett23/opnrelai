@@ -1,5 +1,5 @@
 //! Who may do what in the admin API, and the record of what they did.
-use crate::{auth, error::ApiError, state::AppState, used_by::Who};
+use crate::{auth, error::ApiError, state::AppState};
 use axum::extract::{FromRequestParts, Query};
 use http::request::Parts;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ pub enum Perm {
     Keys,
     /// Add and remove people, and manage teams.
     People,
-    /// Set models, budgets and rate limits below the org.
+    /// Set access policies, and budgets and rate limits below the org.
     Limits,
     /// See usage and logs of the whole org.
     Logs,
@@ -131,10 +131,6 @@ pub struct Member {
 const NOT_ALLOWED: ApiError = ApiError::Forbidden("You do not have permission to do this");
 
 impl Member {
-    pub fn who(&self) -> Who {
-        Who { org: self.org, teams: self.actor.teams.keys().copied().collect() }
-    }
-
     pub fn need(&self, p: Perm) -> Result<(), ApiError> {
         if self.perms.has(p) { Ok(()) } else { Err(NOT_ALLOWED) }
     }
@@ -157,6 +153,31 @@ impl Member {
     pub fn need_team_admin(&self, team: Uuid) -> Result<(), ApiError> {
         let wanted = TEAM_ADMIN.into_iter().collect();
         if self.perms_for(Some(team)).includes(wanted) { Ok(()) } else { Err(NOT_ALLOWED) }
+    }
+
+    /// The teams of this org they are in, oldest first.
+    pub async fn own_teams(&self, state: &AppState) -> Result<Vec<(Uuid, String)>, ApiError> {
+        Ok(sqlx::query_as(
+            "select t.id, t.name from team_members m join teams t on t.id = m.team_id
+             where m.user_id = $1 and m.org_id = $2 order by t.id",
+        )
+        .bind(self.actor.user.id)
+        .bind(self.org)
+        .fetch_all(&state.db)
+        .await?)
+    }
+
+    /// The team that pays for what they do for themselves. Whoever is in several has to say which, and
+    /// nobody in a team can go without.
+    pub async fn paying_team(&self, state: &AppState, asked: Option<Uuid>) -> Result<Option<Uuid>, ApiError> {
+        let teams = self.own_teams(state).await?;
+        match (asked, &teams[..]) {
+            (Some(t), all) if all.iter().any(|(id, _)| *id == t) => Ok(asked),
+            (Some(_), _) => Err(ApiError::Invalid("You are not in the team that should pay for this".into())),
+            (None, []) => Ok(None),
+            (None, [(only, _)]) => Ok(Some(*only)),
+            _ => Err(ApiError::Invalid("You are in several teams. Choose which one pays for this".into())),
+        }
     }
 
     /// Teams whose logs, usage and keys this person may see in full.

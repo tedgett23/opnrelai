@@ -14,14 +14,9 @@ create table config_version (
 );
 insert into config_version default values;
 
--- Every `models` column below lists what may be used, as `provider/model` or route names with `*`
--- as a wildcard. Null means anything the level above allows. `tools` does the same for MCP tools, as
--- `server/tool`.
 create table orgs (
     id          uuid primary key,
     name        text not null unique,
-    models      text[],
-    tools       text[],
     log_content boolean not null default false,      -- keep prompts and responses
     log_headers boolean not null default false,      -- keep request header values, credentials masked
     show_keys   boolean not null default true,       -- virtual keys can be viewed after they are made
@@ -71,21 +66,43 @@ create table org_members (
     role_id uuid references roles on delete set null,    -- adds to what a member may do
     -- which connection gave this place; null if it was given by hand, which signing in never changes
     sso_id  uuid references sso_connections on delete set null,
-    models  text[],
-    tools   text[],
     primary key (org_id, user_id)
 );
 create index org_members_user on org_members (user_id);
 
-create table teams (
+-- What the people and keys of a team may use. `models` lists `provider/model` and route names with `*`
+-- as a wildcard, and `tools` does the same for MCP tools, as `server/tool`. Null means everything the
+-- org has. Keys have the same lists, which only narrow this.
+create table policies (
     id         uuid primary key,
     org_id     uuid not null references orgs on delete cascade,
     name       text not null,
+    is_default boolean not null default false,       -- for everyone whose team has no policy of its own
     models     text[],
     tools      text[],
     created_at timestamptz not null default now(),
     unique (org_id, name),
     unique (org_id, id)
+);
+create unique index policies_default on policies (org_id) where is_default;
+
+-- Every org has a default policy from the start, however it is made.
+create function add_default_policy() returns trigger language plpgsql as $$
+begin
+    insert into policies (id, org_id, name, is_default) values (gen_random_uuid(), new.id, 'Default', true);
+    return null;
+end $$;
+create trigger add_default_policy after insert on orgs for each row execute function add_default_policy();
+
+create table teams (
+    id         uuid primary key,
+    org_id     uuid not null references orgs on delete cascade,
+    name       text not null,
+    policy_id  uuid,                                 -- null: the org's default policy
+    created_at timestamptz not null default now(),
+    unique (org_id, name),
+    unique (org_id, id),
+    foreign key (org_id, policy_id) references policies (org_id, id)
 );
 
 create table team_members (
@@ -275,8 +292,10 @@ create table limits (
     period  text not null check (period in ('minute', 'hour', 'day', 'week', 'month')),
     amount  bigint not null check (amount > 0),          -- billionths of a US dollar for cost
     strict  boolean not null default false,              -- ask Postgres before every request
+    per_person boolean not null default false,           -- each person in the team gets this much
     check (num_nonnulls(team_id, user_id, key_id) <= 1),
-    unique nulls not distinct (org_id, team_id, user_id, key_id, metric, period),
+    check (not per_person or team_id is not null),
+    unique nulls not distinct (org_id, team_id, user_id, key_id, metric, period, per_person),
     foreign key (org_id, team_id) references teams (org_id, id) on delete cascade,
     foreign key (org_id, user_id) references org_members (org_id, user_id) on delete cascade
 );
@@ -350,16 +369,14 @@ create table mcp_sessions (
 );
 create index mcp_sessions_used on mcp_sessions (used_at);
 
--- Who may use a provider, route or MCP server that is not for everyone: an org, or one of its teams.
+-- Which orgs have a provider, route or MCP server that is not for everyone.
 create table grants (
     provider_id uuid references providers on delete cascade,
     route_id    uuid references routes on delete cascade,
     server_id   uuid references mcp_servers on delete cascade,
     org_id      uuid not null references orgs on delete cascade,
-    team_id     uuid,                                         -- null: everyone in the org
     check (num_nonnulls(provider_id, route_id, server_id) = 1),
-    unique nulls not distinct (provider_id, route_id, server_id, org_id, team_id),
-    foreign key (org_id, team_id) references teams (org_id, id) on delete cascade
+    unique nulls not distinct (provider_id, route_id, server_id, org_id)
 );
 create index grants_route on grants (route_id);
 create index grants_server on grants (server_id);
@@ -367,10 +384,12 @@ create index grants_server on grants (server_id);
 -- What all nodes together have used. Periods follow the UTC calendar.
 create table limit_usage (
     limit_id     uuid not null references limits on delete cascade,
+    -- for limits per person; all zeros when it is counted for all together
+    user_id      uuid not null default '00000000-0000-0000-0000-000000000000',
     window_start timestamptz not null,
     used         bigint not null,
     updated_at   timestamptz not null,
-    primary key (limit_id, window_start)
+    primary key (limit_id, user_id, window_start)
 );
 create index limit_usage_updated on limit_usage (updated_at);
 
@@ -400,6 +419,7 @@ create table chats (
     user_id    uuid not null references users on delete cascade,
     title      text not null,
     model      text not null,
+    team_id    uuid references teams on delete set null,    -- who pays; null for people without a team
     effort     text,                                -- how much to think; null leaves it to the model
     servers    text[] not null,                     -- MCP servers switched on
     allowed    text[] not null default '{}',        -- tools that may run without asking first
@@ -434,6 +454,7 @@ create trigger bump after insert or update or delete on mcp_servers     for each
 create trigger bump after insert or update or delete on mcp_tools       for each statement execute function bump_config();
 create trigger bump after insert or update or delete on grants          for each statement execute function bump_config();
 create trigger bump after insert or update or delete on orgs            for each statement execute function bump_config();
+create trigger bump after insert or update or delete on policies        for each statement execute function bump_config();
 create trigger bump after insert or update or delete on teams           for each statement execute function bump_config();
 create trigger bump after insert or update or delete on org_members     for each statement execute function bump_config();
 create trigger bump after insert or update or delete on team_members    for each statement execute function bump_config();

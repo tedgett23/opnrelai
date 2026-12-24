@@ -317,7 +317,10 @@ async fn permissions_and_limits_apply_to_chats() {
     let said = events(ask(&person, json!({ "text": "Two" })).await).await;
     assert!(messages(&said)[1]["error"].as_str().unwrap().contains("limit"), "{said:?}");
 
-    n.ok("PATCH", &format!("/members/{id}"), json!({ "limits": [], "models": ["other/*"] })).await;
+    n.ok("PATCH", &format!("/members/{id}"), json!({ "limits": [] })).await;
+    let policy = n.ok("GET", "/policies", Value::Null).await[0]["id"].as_str().unwrap().to_string();
+    let other = json!({ "name": "Default", "models": ["other/*"], "tools": null });
+    n.ok("PUT", &format!("/policies/{policy}"), other).await;
     assert_eq!(person.ok("GET", "/chats/options", Value::Null).await["models"], json!([]));
     let said = events(ask(&person, json!({ "text": "Three" })).await).await;
     assert!(messages(&said)[1]["error"].as_str().unwrap().contains("may not use"), "{said:?}");
@@ -464,5 +467,41 @@ async fn models_think_as_much_as_they_are_told() {
         assert!(said.iter().all(|e| e["type"] != "context"), "no news");
         assert_eq!(model.last()["reasoning"], sent, "{name} {effort}");
     }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_team_pays_for_a_chat() {
+    let (db, n, model) = start().await;
+    let (ann, ann_id) = n.person("ann@example.com", "", json!({})).await;
+    let mut teams = vec![];
+    for name in ["One", "Two"] {
+        let team = n.ok("POST", "/teams", json!({ "name": name })).await["id"].as_str().unwrap().to_owned();
+        n.ok("PUT", &format!("/teams/{team}/members/{ann_id}"), json!({ "role": "member" })).await;
+        teams.push(team);
+    }
+    let (one, two) = (&teams[0], &teams[1]);
+    let limits = json!([{ "metric": "requests", "period": "month", "amount": 1, "strict": true, "per_person": false }]);
+    n.ok("PATCH", &format!("/teams/{one}"), json!({ "limits": limits })).await;
+    n.ok("POST", "/policies", json!({ "name": "Nothing", "models": [], "tools": null, "teams": [two] })).await;
+
+    let options = async |q: String| ann.ok("GET", &format!("/chats/options{q}"), Value::Null).await;
+    let all = options(String::new()).await;
+    assert_eq!((&all["team"], all["teams"].as_array().unwrap().len()), (&json!(one), 2));
+    assert!(!all["models"].as_array().unwrap().is_empty());
+    let other = options(format!("?team={two}")).await;
+    assert_eq!((&other["team"], &other["models"]), (&json!(two), &json!([])));
+
+    assert_eq!(ask(&ann, json!({ "text": "Hi" })).await.status(), 400, "which team?");
+    model.says(json!({ "content": "Hello" }));
+    let said = events(ask(&ann, json!({ "text": "Hi", "team": one })).await).await;
+    assert_eq!(messages(&said)[1]["content"], "Hello");
+    let id = said[0]["id"].as_str().unwrap();
+    assert_eq!(ann.ok("GET", &format!("/chats/{id}"), Value::Null).await["team_id"], json!(one));
+    let said = events(ask(&ann, json!({ "chat": id, "text": "More", "team": one })).await).await;
+    assert!(json!(said).to_string().contains("team One"), "the budget is used up: {said:?}");
+    let said = events(ask(&ann, json!({ "chat": id, "text": "More", "team": two })).await).await;
+    assert!(!json!(said).to_string().contains("Hello"), "not in that team's policy: {said:?}");
+    assert_eq!(ann.ok("GET", &format!("/chats/{id}"), Value::Null).await["team_id"], json!(two));
     db.drop().await;
 }

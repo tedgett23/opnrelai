@@ -609,8 +609,9 @@ async fn rules_limits_and_logs_cover_tools() {
         list("/mcp", &key).await,
         ["files__read_a", "files__read_b", "mail__read_a", "mail__read_b", "mail__write"]
     );
-    n.ok("PATCH", &format!("/teams/{team}"), json!({ "tools": ["files/*"] })).await;
-    assert_eq!(list("/mcp", &key).await, ["files__read_a", "files__read_b"], "every level has a say");
+    let policy = json!({ "name": "Files", "models": null, "tools": ["files/*"], "teams": [team] });
+    n.ok("POST", "/policies", policy).await;
+    assert_eq!(list("/mcp", &key).await, ["files__read_a", "files__read_b"], "the policy and the key both have a say");
     assert_eq!(n.say("/mcp/mail", &key, &[], json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).await.0, 404);
     let r = n.rpc("/mcp/files", &key, &[], "prompts/list", json!({})).await;
     assert_eq!(r["error"]["code"], -32601, "prompts need access to the whole server");
@@ -1072,7 +1073,7 @@ async fn code_mode_runs_scripts_instead_of_listing_tools() {
 }
 
 #[tokio::test]
-async fn servers_are_given_to_teams() {
+async fn servers_are_given_to_orgs_and_teams() {
     let db = Db::new().await;
     let mut n = db.node(KEY_A).await.unwrap();
     n.setup().await;
@@ -1087,8 +1088,13 @@ async fn servers_are_given_to_teams() {
     let ((ours, _), (theirs, _)) = tokio::join!(server(named("ours")), server(named("theirs")));
     let org = n.ok("GET", "/orgs", Value::Null).await[0]["id"].clone();
     let team = n.ok("POST", "/teams", json!({ "name": "Team" })).await["id"].as_str().unwrap().to_string();
-    let to_team = json!({ "everyone": false, "places": [{ "org_id": org, "team_id": team }] });
-    let id = n.mcp("desk", &ours, json!({ "used_by": to_team })).await["server"]["id"].clone();
+    let ours_only = json!({ "used_by": { "everyone": false, "orgs": [org] } });
+    let id = n.mcp("desk", &ours, ours_only).await["server"]["id"].clone();
+    // Only the team may use it.
+    let default = n.ok("GET", "/policies", Value::Null).await[0]["id"].as_str().unwrap().to_string();
+    n.ok("PUT", &format!("/policies/{default}"), json!({ "name": "Default", "models": null, "tools": [] })).await;
+    let policy = json!({ "name": "Desk", "models": null, "tools": ["desk/ours"], "teams": [team] });
+    n.ok("POST", "/policies", policy).await;
     let (ann, ann_id) = n.person("ann@example.com", "", json!({})).await;
     let key = ann.ok("POST", "/keys", json!({ "name": "mine", "personal": true })).await["secret"].clone();
     let list =
@@ -1097,20 +1103,19 @@ async fn servers_are_given_to_teams() {
 
     assert_eq!((list().await, page().await), (json!([]), json!([])));
     assert_eq!(ann.ok("GET", "/models", Value::Null).await["tools"], json!([]));
-    assert_eq!(n.ok("GET", "/models", Value::Null).await["tools"], json!(["desk/ours"]), "an admin can allow it");
+    let all = n.ok("GET", "/models", Value::Null).await;
+    assert_eq!((&all["tools"], &all["servers"]), (&json!(["desk/ours"]), &json!(["desk"])), "an admin can allow it");
+    assert!(all["about"]["desk/ours"].is_string());
     n.ok("PUT", &format!("/teams/{team}/members/{ann_id}"), json!({ "role": "member" })).await;
     assert_eq!((&list().await[0]["name"], &page().await[0]["id"]), (&json!("desk__ours"), &id));
 
-    // One for everyone may have the same name, and the team keeps its own.
+    // One for everyone may have the same name, and the org keeps its own.
     n.mcp("desk", &theirs, json!({})).await;
-    assert_eq!(list().await.as_array().unwrap().len(), 1);
-    assert_eq!(list().await[0]["name"], "desk__ours");
+    assert_eq!((list().await.as_array().unwrap().len(), &list().await[0]["name"]), (1, &json!("desk__ours")));
     let path = format!("/mcp/servers/{}", id.as_str().unwrap());
     let clash = json!({ "used_by": { "everyone": true } });
     assert_eq!(n.api("PATCH", &path, clash).await.0, 409);
     n.ok("PATCH", &path, json!({ "used_by": { "everyone": false } })).await;
-    assert_eq!(list().await[0]["name"], "desk__theirs");
-    let log = n.ok("GET", "/audit?q=desk", Value::Null).await.to_string();
-    assert!(log.contains("Default / Team") || log.contains(" / Team"), "{log}");
+    assert_eq!((list().await, page().await), (json!([]), json!([])), "the policy does not name the other one's tool");
     db.drop().await;
 }

@@ -209,7 +209,7 @@ impl Visit {
             let has_account = !matches!(s.auth, Auth::Personal) || self.key.user_id.is_some();
             named && has_account && (self.whole(s) || self.tools(s).next().is_some())
         };
-        self.snap.mcp_for(&self.key.who).filter(|s| usable(s)).cloned().collect()
+        self.snap.mcp_for(self.key.org_id).filter(|s| usable(s)).cloned().collect()
     }
 
     /// Prompts and resources have no rules of their own, so they need access to all of a server.

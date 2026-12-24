@@ -112,12 +112,15 @@ pub struct LimitRow {
     pub period: String,
     pub amount: i64,
     pub strict: bool,
+    pub per_person: bool,
     pub owner: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Limit {
     pub id: Uuid,
+    /// Whose use it counts, when each person has their own count. All zeros otherwise.
+    pub user: Uuid,
     pub metric: Metric,
     pub period: Period,
     pub amount: i64,
@@ -136,12 +139,26 @@ impl Limit {
         };
         Some(Self {
             id: r.id,
+            user: Uuid::nil(),
             metric: Metric::parse(&r.metric)?,
             period: Period::parse(&r.period)?,
             amount: r.amount,
             strict: r.strict,
-            owner: format!("{kind} {}", r.owner),
+            owner: if r.per_person {
+                format!("user's share of team {}", r.owner)
+            } else {
+                format!("{kind} {}", r.owner)
+            },
         })
+    }
+
+    /// The same limit with a count of its own for one person.
+    pub fn for_person(&self, user: Uuid) -> Self {
+        Self { user, ..self.clone() }
+    }
+
+    fn slot(&self, start: DateTime<Utc>) -> Slot {
+        (self.id, self.user, start)
     }
 
     pub fn is_budget(&self) -> bool {
@@ -182,7 +199,8 @@ pub struct Spent {
     pub tokens: i64,
 }
 
-type Slot = (Uuid, DateTime<Utc>);
+/// The limit, the person if it counts them apart, and when the period began.
+type Slot = (Uuid, Uuid, DateTime<Utc>);
 
 /// Use of one limit in one period.
 #[derive(Default)]
@@ -233,7 +251,7 @@ impl Limits {
             let stale = inner.synced.is_none_or(|t| t.elapsed() > STALE);
             for l in limits {
                 let (start, end) = l.period.window(now);
-                let c = inner.counters.get(&(l.id, start));
+                let c = inner.counters.get(&l.slot(start));
                 let (known, own) = c.map_or((0, 0), |c| (c.known, c.sending + c.pending));
                 let over = if stale && !l.strict {
                     own >= ((l.amount - known) / inner.nodes).max(1) || known >= l.amount
@@ -246,12 +264,12 @@ impl Limits {
             }
             for l in limits {
                 let (start, end) = l.period.window(now);
-                let c = inner.counters.entry((l.id, start)).or_default();
+                let c = inner.counters.entry(l.slot(start)).or_default();
                 c.end = Some(end);
                 match (l.metric.counts_calls(), l.strict) {
                     (true, true) => claims.push(l),
                     (true, false) => c.pending += 1,
-                    (_, true) => strict.push((l.id, start)),
+                    (_, true) => strict.push(l.slot(start)),
                     _ => {}
                 }
             }
@@ -263,7 +281,7 @@ impl Limits {
         if checked.is_err() {
             let mut inner = self.inner.lock().unwrap();
             for l in limits.iter().filter(|l| l.metric.counts_calls() && !l.strict) {
-                if let Some(c) = inner.counters.get_mut(&(l.id, l.period.window(now).0)) {
+                if let Some(c) = inner.counters.get_mut(&l.slot(l.period.window(now).0)) {
                     c.pending -= 1;
                 }
             }
@@ -289,7 +307,7 @@ impl Limits {
             let inner = self.inner.lock().unwrap();
             for l in limits.iter().filter(|l| l.strict && !l.metric.counts_calls()) {
                 let (start, end) = l.period.window(now);
-                if inner.counters.get(&(l.id, start)).is_some_and(|c| c.used() >= l.amount) {
+                if inner.counters.get(&l.slot(start)).is_some_and(|c| c.used() >= l.amount) {
                     return Err(refuse(l, now, end));
                 }
             }
@@ -318,19 +336,20 @@ impl Limits {
         for l in claims {
             let start = l.period.window(now).0;
             let used: Option<i64> = sqlx::query_scalar(
-                "insert into limit_usage as u (limit_id, window_start, used, updated_at)
-                 select id, $2, 1, clock_timestamp() from limits where id = $1
-                 on conflict (limit_id, window_start) do update set used = u.used + 1, updated_at = excluded.updated_at
+                "insert into limit_usage as u (limit_id, user_id, window_start, used, updated_at)
+                 select id, $4, $2, 1, clock_timestamp() from limits where id = $1
+                 on conflict (limit_id, user_id, window_start) do update set used = u.used + 1, updated_at = excluded.updated_at
                     where u.used < $3
                  returning used",
             )
             .bind(l.id)
             .bind(start)
             .bind(l.amount)
+            .bind(l.user)
             .fetch_optional(&mut *tx)
             .await?;
             let Some(used) = used else { return Ok(Some(l)) };
-            totals.push(((l.id, start), used));
+            totals.push((l.slot(start), used));
         }
         tx.commit().await?;
         let mut inner = self.inner.lock().unwrap();
@@ -356,7 +375,7 @@ impl Limits {
                 continue;
             }
             let (start, end) = l.period.window(now);
-            let c = inner.counters.entry((l.id, start)).or_default();
+            let c = inner.counters.entry(l.slot(start)).or_default();
             c.end = Some(end);
             c.pending = c.pending.saturating_add(amount);
             // The closer the limit, the sooner the other nodes should know.
@@ -370,13 +389,14 @@ impl Limits {
 
     /// Adds these counters to Postgres and learns the new totals.
     async fn send(&self, slots: Vec<Slot>) -> Result<(), sqlx::Error> {
-        let (mut ids, mut starts, mut amounts) = (vec![], vec![], vec![]);
+        let (mut ids, mut users, mut starts, mut amounts) = (vec![], vec![], vec![], vec![]);
         {
             let mut inner = self.inner.lock().unwrap();
             for slot in slots {
                 if let Some(c) = inner.counters.get_mut(&slot) {
                     ids.push(slot.0);
-                    starts.push(slot.1);
+                    users.push(slot.1);
+                    starts.push(slot.2);
                     amounts.push(std::mem::take(&mut c.pending));
                     c.sending += amounts[amounts.len() - 1];
                 }
@@ -386,21 +406,22 @@ impl Limits {
             return Ok(());
         }
         // If this future is dropped by a timeout, the counts go back to waiting.
-        let mut guard =
-            Unsent { limits: self, slots: ids.iter().copied().zip(starts.iter().copied()).collect(), amounts };
-        let totals: Vec<(Uuid, DateTime<Utc>, i64)> = sqlx::query_as(
+        let slots = ids.iter().zip(&users).zip(&starts).map(|((id, user), start)| (*id, *user, *start)).collect();
+        let mut guard = Unsent { limits: self, slots, amounts };
+        let totals: Vec<(Uuid, Uuid, DateTime<Utc>, i64)> = sqlx::query_as(
             // In a fixed order, so nodes writing at once cannot deadlock. Deleted limits are skipped.
-            "insert into limit_usage as u (limit_id, window_start, used, updated_at)
-             select l.id, t.start, t.used, clock_timestamp()
-             from unnest($1::uuid[], $2::timestamptz[], $3::bigint[]) as t (id, start, used)
-             join limits l on l.id = t.id order by l.id, t.start
-             on conflict (limit_id, window_start) do update
+            "insert into limit_usage as u (limit_id, user_id, window_start, used, updated_at)
+             select l.id, t.person, t.start, t.used, clock_timestamp()
+             from unnest($1::uuid[], $2::timestamptz[], $3::bigint[], $4::uuid[]) as t (id, start, used, person)
+             join limits l on l.id = t.id order by l.id, t.person, t.start
+             on conflict (limit_id, user_id, window_start) do update
                 set used = u.used + excluded.used, updated_at = excluded.updated_at
-             returning limit_id, window_start, used",
+             returning limit_id, user_id, window_start, used",
         )
         .bind(&ids)
         .bind(&starts)
         .bind(&guard.amounts)
+        .bind(&users)
         .fetch_all(&self.db)
         .await?;
         let sent = std::mem::take(&mut guard.slots);
@@ -410,8 +431,8 @@ impl Limits {
                 c.sending -= amount;
             }
         }
-        for (id, start, used) in totals {
-            let c = inner.counters.entry((id, start)).or_default();
+        for (id, user, start, used) in totals {
+            let c = inner.counters.entry((id, user, start)).or_default();
             // Answers can arrive out of order, and totals only grow.
             c.known = c.known.max(used);
         }
@@ -429,21 +450,21 @@ impl Limits {
         self.send(waiting).await?;
         // With a margin for transactions that were still open last time. The first read takes it all.
         let since = since.map_or(40.0 * 86_400.0, |t| t.elapsed().as_secs_f64() + 5.0);
-        let rows: Vec<(Uuid, DateTime<Utc>, i64)> = sqlx::query_as(
-            "select limit_id, window_start, used from limit_usage where updated_at > now() - make_interval(secs => $1)",
+        let rows: Vec<(Uuid, Uuid, DateTime<Utc>, i64)> = sqlx::query_as(
+            "select limit_id, user_id, window_start, used from limit_usage where updated_at > now() - make_interval(secs => $1)",
         )
         .bind(since)
         .fetch_all(&self.db)
         .await?;
         let now = Utc::now();
         let mut inner = self.inner.lock().unwrap();
-        for (id, start, used) in rows {
-            let c = inner.counters.entry((id, start)).or_default();
+        for (id, user, start, used) in rows {
+            let c = inner.counters.entry((id, user, start)).or_default();
             c.known = c.known.max(used);
         }
         // No period is longer than a month, whatever the limit turns out to be.
         let over = |start: &DateTime<Utc>, c: &Counter| c.end.unwrap_or(*start + TimeDelta::days(32)) < now;
-        inner.counters.retain(|(_, start), c| c.pending != 0 || c.sending != 0 || !over(start, c));
+        inner.counters.retain(|(_, _, start), c| c.pending != 0 || c.sending != 0 || !over(start, c));
         inner.synced = Some(began);
         Ok(())
     }
@@ -553,7 +574,15 @@ mod tests {
 
     fn limit(metric: Metric, amount: i64) -> Arc<Limit> {
         let owner = "team Support".into();
-        Arc::new(Limit { id: Uuid::now_v7(), metric, period: Period::Month, amount, strict: false, owner })
+        Arc::new(Limit {
+            id: Uuid::now_v7(),
+            user: Uuid::nil(),
+            metric,
+            period: Period::Month,
+            amount,
+            strict: false,
+            owner,
+        })
     }
 
     #[tokio::test]
@@ -576,6 +605,14 @@ mod tests {
             limits.admit(&only).await.unwrap();
         }
         assert!(limits.admit(&only).await.is_err());
+
+        // Each person has their own count.
+        let each = self::limit(Metric::Requests, 1);
+        for user in [1, 2] {
+            let own = [Arc::new(each.for_person(Uuid::from_u128(user)))];
+            limits.admit(&own).await.unwrap();
+            assert!(limits.admit(&own).await.is_err());
+        }
 
         // Out of touch with one other node running, only half of what is left is ours.
         limits.inner.lock().unwrap().synced = None;

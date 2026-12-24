@@ -11,7 +11,7 @@
 	const PERMS: [Perm, string, string][] = [
 		['keys', 'Manage keys', 'Create, pause and delete everyone’s keys'],
 		['people', 'Manage people', 'Add and remove people, and manage teams'],
-		['limits', 'Set limits', 'Models, budgets and rate limits of teams, people and keys'],
+		['limits', 'Set access and limits', 'Access policies, and budgets and rate limits of teams, people and keys'],
 		['logs', 'See all usage', 'Usage and logs of the whole organization, without conversations'],
 		['content', 'Read conversations', 'Saved prompts and responses, in logs they can see'],
 		['settings', 'Change settings', 'Decide whether conversations and headers are saved'],

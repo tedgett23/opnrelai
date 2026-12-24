@@ -4,7 +4,8 @@ use crate::{
     admin::{Result, saved},
     auth, crypto,
     error::ApiError,
-    keys::{LimitEdit, Models, Owner, check_models, describe, limits_json, present, save_limits},
+    keys::{LimitEdit, Owner, limits_json, present, save_limits},
+    policies,
     state::AppState,
 };
 use axum::{
@@ -21,7 +22,7 @@ use uuid::Uuid;
 
 const INVITE_DAYS: i32 = 7;
 
-fn named(name: &str) -> Result<&str> {
+pub fn named(name: &str) -> Result<&str> {
     match name.trim() {
         "" => Err(ApiError::Invalid("Enter a name".into())),
         n if n.chars().count() > 100 => Err(ApiError::Invalid("That name is too long".into())),
@@ -35,8 +36,6 @@ fn named(name: &str) -> Result<&str> {
 pub struct OrgView {
     id: Uuid,
     name: String,
-    models: Option<Vec<String>>,
-    tools: Option<Vec<String>>,
     limits: Value,
     people: i64,
     teams: i64,
@@ -45,7 +44,7 @@ pub struct OrgView {
 }
 
 const ORG_SELECT: &str = concat!(
-    "select o.id, o.name, o.models, o.tools, ",
+    "select o.id, o.name, ",
     limits_json!("l.org_id = o.id and num_nonnulls(l.team_id, l.user_id, l.key_id) = 0"),
     " as limits,
         (select count(*) from org_members m where m.org_id = o.id) as people,
@@ -78,51 +77,33 @@ pub async fn create_org(
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
-/// For orgs and teams alike.
 #[derive(Deserialize)]
-pub struct EditGroup {
+pub struct EditOrg {
     name: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    models: Models,
-    #[serde(default, deserialize_with = "present")]
-    tools: Models,
     limits: Option<Vec<LimitEdit>>,
 }
 
-impl EditGroup {
-    fn details(&self) -> Value {
-        let mut details = json!({});
-        describe(&mut details, &self.models, &self.tools, &self.limits);
-        if let Some(n) = &self.name {
-            details["name"] = n.trim().into();
-        }
-        details
-    }
-}
-
-/// What an org may use comes from the install, so its own admins cannot change this.
+/// An org's budget comes from the install, so its own admins cannot change this.
 pub async fn update_org(
     State(state): State<AppState>,
     Admin(actor): Admin,
     Path(id): Path<Uuid>,
-    Json(req): Json<EditGroup>,
+    Json(req): Json<EditOrg>,
 ) -> Result<StatusCode> {
-    let details = req.details();
+    let mut details = json!({});
+    let new = req.name.as_deref().map(named).transpose()?;
+    if let Some(n) = new {
+        details["name"] = n.into();
+    }
     let mut tx = state.db.begin().await?;
-    let name: String = sqlx::query_scalar(
-        "update orgs set name = coalesce($2, name), models = case when $3 then $4 else models end,
-         tools = case when $5 then $6 else tools end where id = $1 returning name",
-    )
-    .bind(id)
-    .bind(req.name.as_deref().map(named).transpose()?)
-    .bind(req.models.is_some())
-    .bind(req.models.flatten().map(check_models).transpose()?)
-    .bind(req.tools.is_some())
-    .bind(req.tools.flatten().map(check_models).transpose()?)
-    .fetch_one(&mut *tx)
-    .await?;
+    let name: String = sqlx::query_scalar("update orgs set name = coalesce($2, name) where id = $1 returning name")
+        .bind(id)
+        .bind(new)
+        .fetch_one(&mut *tx)
+        .await?;
     if let Some(l) = &req.limits {
         save_limits(&mut tx, id, Owner::default(), l).await?;
+        details["limits"] = json!(l);
     }
     audit(&mut tx, &actor.user, Some(id), "org.update", &name, details).await?;
     tx.commit().await?;
@@ -155,15 +136,16 @@ pub async fn delete_org(
 pub struct TeamView {
     id: Uuid,
     name: String,
-    models: Option<Vec<String>>,
-    tools: Option<Vec<String>>,
+    /// Null for the org's default policy.
+    policy_id: Option<Uuid>,
+    policy: Option<String>,
     limits: Value,
     members: Value,
     keys: i64,
 }
 
 const TEAM_SELECT: &str = concat!(
-    "select t.id, t.name, t.models, t.tools, ",
+    "select t.id, t.name, t.policy_id, (select p.name from policies p where p.id = t.policy_id) as policy, ",
     limits_json!("l.team_id = t.id"),
     " as limits,
         (select coalesce(jsonb_agg(jsonb_build_object('user_id', u.id, 'name', coalesce(nullif(u.name, ''), u.email),
@@ -209,36 +191,41 @@ pub async fn create_team(
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
+#[derive(Deserialize)]
+pub struct EditTeam {
+    name: Option<String>,
+    /// Null for the default policy.
+    #[serde(default, deserialize_with = "present")]
+    policy_id: Option<Option<Uuid>>,
+    limits: Option<Vec<LimitEdit>>,
+}
+
 pub async fn update_team(
     State(state): State<AppState>,
     m: Member,
     Path(id): Path<Uuid>,
-    Json(req): Json<EditGroup>,
+    Json(req): Json<EditTeam>,
 ) -> Result<StatusCode> {
     let team = find_team(&state, &m, id).await?;
-    // A team's own limits are set from above, not by the team's admins.
-    if req.models.is_some() || req.tools.is_some() || req.limits.is_some() {
+    // A team's policy and limits are set from above, not by the team's admins.
+    if req.policy_id.is_some() || req.limits.is_some() {
         m.need(Perm::Limits)?;
     }
     if req.name.is_some() {
         m.need(Perm::People)?;
     }
-    let details = req.details();
+    let mut details = json!({});
     let mut tx = state.db.begin().await?;
-    sqlx::query(
-        "update teams set name = coalesce($2, name), models = case when $3 then $4 else models end,
-         tools = case when $5 then $6 else tools end where id = $1",
-    )
-    .bind(id)
-    .bind(req.name.as_deref().map(named).transpose()?)
-    .bind(req.models.is_some())
-    .bind(req.models.flatten().map(check_models).transpose()?)
-    .bind(req.tools.is_some())
-    .bind(req.tools.flatten().map(check_models).transpose()?)
-    .execute(&mut *tx)
-    .await?;
+    if let Some(name) = req.name.as_deref().map(named).transpose()? {
+        sqlx::query("update teams set name = $2 where id = $1").bind(id).bind(name).execute(&mut *tx).await?;
+        details["name"] = name.into();
+    }
+    if let Some(policy) = req.policy_id {
+        details["policy"] = policies::set(&mut tx, m.org, id, policy).await?.into();
+    }
     if let Some(l) = &req.limits {
         save_limits(&mut tx, m.org, Owner { team: Some(id), ..Default::default() }, l).await?;
+        details["limits"] = json!(l);
     }
     audit(&mut tx, &m.actor.user, Some(m.org), "team.update", &team.name, details).await?;
     tx.commit().await?;
@@ -364,9 +351,9 @@ pub struct MemberView {
     role_name: Option<String>,
     #[serde(skip)]
     permissions: Option<Vec<String>>,
-    models: Option<Vec<String>>,
-    tools: Option<Vec<String>>,
     limits: Value,
+    /// What they used of limits that their teams set for each person.
+    shares: Value,
     teams: Vec<String>,
 }
 
@@ -381,9 +368,15 @@ const MEMBER_SELECT: &str = concat!(
         u.password_hash is null and not exists (select 1 from sso_identities i where i.user_id = u.id) as pending,
         (select s.name from sso_connections s where s.id = m.sso_id) as sso,
         (select count(*) from org_members o where o.user_id = u.id) as orgs,
-        m.role, m.role_id, r.name as role_name, r.permissions, m.models, m.tools, ",
+        m.role, m.role_id, r.name as role_name, r.permissions, ",
     limits_json!("l.org_id = m.org_id and l.user_id = m.user_id"),
     " as limits,
+        (select coalesce(jsonb_agg(jsonb_build_object('team', t.name, 'metric', l.metric, 'period', l.period, 'amount', l.amount,
+            'strict', l.strict, 'per_person', true, 'used', coalesce((select u.used from limit_usage u where u.limit_id = l.id
+                and u.user_id = m.user_id and u.window_start = date_trunc(l.period, now(), 'UTC')), 0))
+            order by lower(t.name), l.metric, l.amount), '[]')
+         from limits l join teams t on t.id = l.team_id
+         join team_members tm on tm.team_id = t.id and tm.user_id = m.user_id where l.per_person and l.org_id = m.org_id) as shares,
         array(select t.name from team_members tm join teams t on t.id = tm.team_id
               where tm.org_id = m.org_id and tm.user_id = m.user_id order by lower(t.name)) as teams
      from org_members m join users u on u.id = m.user_id left join roles r on r.id = m.role_id
@@ -489,10 +482,6 @@ pub struct EditMember {
     role: Option<String>,
     /// Goes with `role`; leaving it out clears it.
     role_id: Option<Uuid>,
-    #[serde(default, deserialize_with = "present")]
-    models: Models,
-    #[serde(default, deserialize_with = "present")]
-    tools: Models,
     limits: Option<Vec<LimitEdit>>,
 }
 
@@ -504,30 +493,25 @@ pub async fn update_member(
 ) -> Result<StatusCode> {
     let member = find_member(&state, m.org, user).await.map_err(|e| hide(&m, e))?;
     let mut details = json!({});
-    describe(&mut details, &req.models, &req.tools, &req.limits);
+    if let Some(l) = &req.limits {
+        m.need(Perm::Limits)?;
+        details["limits"] = json!(l);
+    }
     if let Some(role) = &req.role {
         m.need(Perm::People)?;
         m.need_all(member.perms())?;
         m.need_all(role_perms(&state, role, req.role_id).await?)?;
         details["role"] = role.as_str().into();
     }
-    if req.models.is_some() || req.tools.is_some() || req.limits.is_some() {
-        m.need(Perm::Limits)?;
-    }
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "update org_members set role = coalesce($3, role), role_id = case when $3 is null then role_id else $4 end,
-         sso_id = case when $3 is null then sso_id end,
-         models = case when $5 then $6 else models end, tools = case when $7 then $8 else tools end where org_id = $1 and user_id = $2",
+         sso_id = case when $3 is null then sso_id end where org_id = $1 and user_id = $2",
     )
     .bind(m.org)
     .bind(user)
     .bind(&req.role)
     .bind(req.role_id)
-    .bind(req.models.is_some())
-    .bind(req.models.flatten().map(check_models).transpose()?)
-    .bind(req.tools.is_some())
-    .bind(req.tools.flatten().map(check_models).transpose()?)
     .execute(&mut *tx)
     .await?;
     if let Some(l) = &req.limits {

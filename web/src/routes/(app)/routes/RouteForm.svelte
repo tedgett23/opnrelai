@@ -17,7 +17,7 @@
 	const start = route;
 	let name = $state(start?.name ?? '');
 	// svelte-ignore state_referenced_locally
-	let usedBy = $state<UsedBy>(start ? { ...start.used_by, places: [...start.used_by.places] } : limited ? { everyone: false, places: [{ org_id: places[0].id, team_id: null }] } : { everyone: true, places: [] });
+	let usedBy = $state<UsedBy>(start ? { ...start.used_by, orgs: [...start.used_by.orgs] } : limited ? { everyone: false, orgs: [places[0].id] } : { everyone: true, orgs: [] });
 	let steps = $state<{ id: number; rows: Row[] }[]>(
 		start
 			? [...new Set(start.targets.map((t) => t.tier))].map((tier) => ({
@@ -38,7 +38,7 @@
 		}
 	});
 
-	const partial = $derived(steps.some((s) => s.rows.some((r) => providers.some((p) => p.id === r.provider_id && !p.used_by.everyone))));
+	const partial = $derived(places.length > 1 && steps.some((s) => s.rows.some((r) => providers.some((p) => p.id === r.provider_id && !p.used_by.everyone))));
 	const total = (rows: Row[]) => rows.reduce((n, r) => n + (r.weight || 0), 0);
 	function remove(step: number, row: number) {
 		steps[step].rows.splice(row, 1);
@@ -73,7 +73,7 @@
 		</div>
 		<div>
 			<UsedByEdit {places} {limited} bind:value={usedBy} />
-			{#if partial}<p class="hint">Some providers here are only for some people. People only get answers from those they may use, and the others are skipped.</p>{/if}
+			{#if partial}<p class="hint">Some providers here are only for some organizations. For the others, they are skipped.</p>{/if}
 		</div>
 		{#each steps as step, s (step.id)}
 			<fieldset class="rounded-md border border-line p-3">

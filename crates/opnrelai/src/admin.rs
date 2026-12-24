@@ -3,9 +3,10 @@ use crate::{
     access::{Member, Perm, audit},
     auth, chat,
     error::ApiError,
-    keys, mcp, models, people,
+    keys, mcp, models, people, policies,
     pricing::{self, Price},
     providers::Kind,
+    snapshot::Provider,
     sso,
     state::AppState,
     stats,
@@ -13,7 +14,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     middleware,
     routing::{get, patch, post, put},
 };
@@ -59,6 +60,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/keys/{id}/reveal", post(keys::reveal))
         .route("/orgs", get(people::list_orgs).post(people::create_org))
         .route("/orgs/{id}", patch(people::update_org).delete(people::delete_org))
+        .route("/policies", get(policies::list).post(policies::create))
+        .route("/policies/{id}", put(policies::update).delete(policies::delete))
         .route("/teams", get(people::list_teams).post(people::create_team))
         .route("/teams/{id}", patch(people::update_team).delete(people::delete_team))
         .route("/teams/{id}/members/{user}", put(people::put_team_member).delete(people::delete_team_member))
@@ -113,8 +116,7 @@ struct ProviderView {
 }
 
 const PROVIDER_SELECT: &str = "select p.id, p.owner_id, p.name, p.kind, p.base_url, p.enabled, p.forward_headers, p.models, p.created_at,
-    jsonb_build_object('everyone', p.everyone, 'places', (select coalesce(jsonb_agg(jsonb_build_object(
-        'org_id', g.org_id, 'team_id', g.team_id) order by g.org_id, g.team_id), '[]') from grants g where g.provider_id = p.id)) as used_by,
+    jsonb_build_object('everyone', p.everyone, 'orgs', (select coalesce(jsonb_agg(g.org_id order by g.org_id), '[]') from grants g where g.provider_id = p.id)) as used_by,
     (select coalesce(jsonb_agg(jsonb_build_object('id', k.id, 'hint', k.key_hint, 'weight', k.weight) order by k.created_at, k.id), '[]')
      from provider_keys k where k.provider_id = p.id) as keys,
     (select count(*) from provider_models m where m.provider_id = p.id and m.listed) as model_count,
@@ -493,8 +495,7 @@ struct RouteView {
     targets: Value,
 }
 
-const ROUTE_SELECT: &str = "select r.id, r.owner_id, r.name, jsonb_build_object('everyone', r.everyone, 'places', (select coalesce(jsonb_agg(jsonb_build_object(
-        'org_id', g.org_id, 'team_id', g.team_id) order by g.org_id, g.team_id), '[]') from grants g where g.route_id = r.id)) as used_by,
+const ROUTE_SELECT: &str = "select r.id, r.owner_id, r.name, jsonb_build_object('everyone', r.everyone, 'orgs', (select coalesce(jsonb_agg(g.org_id order by g.org_id), '[]') from grants g where g.route_id = r.id)) as used_by,
     (select coalesce(jsonb_agg(jsonb_build_object(
         'provider_id', t.provider_id, 'model', t.model, 'tier', t.tier, 'weight', t.weight) order by t.tier, t.position), '[]')
     from route_targets t where t.route_id = r.id) as targets
@@ -672,20 +673,58 @@ async fn delete_route(State(state): State<AppState>, m: Manager, Path(id): Path<
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What there is to use, for the pickers in the UI. Those who decide what others may use see what
-/// any team in the org was given, and the rest only what they were given themselves.
-async fn all_models(State(state): State<AppState>, m: Member) -> Json<Value> {
+#[derive(Deserialize)]
+struct Asked {
+    /// About a key that belongs to these, or to the org when neither is given.
+    #[serde(default)]
+    key: bool,
+    team: Option<Uuid>,
+    user: Option<Uuid>,
+}
+
+/// What there is to use, for the pickers in the UI. Those who decide what others may use see all that
+/// the org has, and the rest what they may use themselves. With `key`, it is what that key could use.
+async fn all_models(State(state): State<AppState>, m: Member, Query(q): Query<Asked>) -> Result<Json<Value>> {
+    let may = |p: crate::access::Perms| [Perm::Limits, Perm::Keys].iter().any(|n| p.has(*n));
+    let me = m.actor.user.id;
     let snap = state.snapshot.load_full();
-    let who = if [Perm::Limits, Perm::Keys, Perm::Services].iter().any(|p| m.perms.has(*p)) {
-        snap.anyone_in(m.org)
+    let (access, tools) = if q.key {
+        let known: bool =
+            sqlx::query_scalar("select $1::uuid is null or exists(select 1 from teams where id = $1 and org_id = $2)")
+                .bind(q.team)
+                .bind(m.org)
+                .fetch_one(&state.db)
+                .await?;
+        let own = q.user == Some(me) && q.team.is_none_or(|t| m.actor.teams.contains_key(&t));
+        if !known || !(own || may(m.perms_for(q.team))) {
+            return Err(ApiError::NotFound);
+        }
+        let k = snap.key_for(m.org, q.team, q.user);
+        (k.access, k.tools)
+    } else if may(m.perms) || m.perms.has(Perm::Services) {
+        Default::default()
     } else {
-        m.who()
+        snap.reach(m.org, me)
     };
-    let (routes, models) = snap.models_for(&who, &Default::default());
-    let models: Vec<String> = models.into_iter().map(|(p, m)| format!("{p}/{m}")).collect();
-    let tools: Vec<String> =
-        snap.mcp_for(&who).flat_map(|s| s.tools.iter().map(|t| format!("{}/{}", s.name, t.name))).collect();
-    Json(json!({ "routes": routes, "models": models, "tools": tools }))
+    let (routes, models) = snap.models_for(m.org, &access);
+    // A provider whose models are not known can still be allowed as a whole.
+    let some = |p: &Provider| models.iter().any(|(n, _)| *n == p.name) || access.permits(&format!("{}/*", p.name));
+    let providers: Vec<&str> = snap.providers_for(m.org).filter(|p| some(p)).map(|p| p.name.as_str()).collect();
+    let (mut servers, mut names, mut about) = (vec![], vec![], serde_json::Map::new());
+    for s in snap.mcp_for(m.org).filter(|s| tools.reaches(s)) {
+        servers.push(s.name.as_str());
+        for t in &s.tools {
+            let name = format!("{}/{}", s.name, t.name);
+            if tools.permits(&name) {
+                about.insert(name.clone(), t.description().into());
+                names.push(name);
+            }
+        }
+    }
+    let models: Vec<String> = models.iter().map(|(p, m)| format!("{p}/{m}")).collect();
+    Ok(Json(
+        json!({ "routes": routes, "models": models, "tools": names, "providers": providers, "servers": servers, "about": about }),
+    ))
 }
 
 // ---- Settings ----

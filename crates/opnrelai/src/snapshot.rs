@@ -6,7 +6,7 @@ use crate::{
     models::Thinking,
     pricing::{self, Price},
     providers::Kind,
-    used_by::{Place, Shared, UsedBy, Who, closest, visible},
+    used_by::{Shared, UsedBy, closest, visible},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -158,8 +158,8 @@ impl Shared for Server {
     }
 }
 
-/// The model lists that apply to a key, from its org down to itself. A model must pass every one,
-/// so each level can only narrow what the one above allows.
+/// The lists that apply to a key: from its policy, and its own. A model must pass every one, so a key
+/// can only narrow what its policy allows.
 #[derive(Clone, Default)]
 pub struct Access(Vec<Arc<Vec<String>>>);
 
@@ -176,10 +176,16 @@ impl Access {
         self.0.iter().all(|list| list.iter().any(|p| glob(p, name)))
     }
 
+    /// Whether any part of a server can be used.
+    pub fn reaches(&self, s: &Server) -> bool {
+        self.permits(&format!("{}/*", s.name))
+            || s.tools.iter().any(|t| self.permits(&format!("{}/{}", s.name, t.name)))
+    }
+
     /// The part of a route this key may use. None when that is nothing. A route does not open up
     /// providers that were not given to them, so one route can lead each org to its own provider.
-    fn narrow(&self, who: &Who, name: Option<&str>, route: &Arc<Route>) -> Option<Arc<Route>> {
-        let given = |t: &Target| t.provider.used_by.through(who).is_some();
+    fn narrow(&self, org: Uuid, name: Option<&str>, route: &Arc<Route>) -> Option<Arc<Route>> {
+        let given = |t: &Target| t.provider.used_by.through(org).is_some();
         if self.0.is_empty() && route.tiers.iter().flatten().all(given) {
             return Some(route.clone());
         }
@@ -214,11 +220,10 @@ pub struct VirtualKey {
     pub id: Uuid,
     pub org_id: Uuid,
     pub team_id: Option<Uuid>,
-    /// Decides what was given to it.
-    pub who: Who,
     /// The owner of a personal key.
     pub user_id: Option<Uuid>,
     pub name: Arc<str>,
+    /// Models and routes.
     pub access: Access,
     /// MCP tools, as `server/tool`.
     pub tools: Access,
@@ -235,53 +240,77 @@ pub struct OrgSettings {
     pub log_headers: bool,
 }
 
-/// What was set above keys, by org, team or person in an org.
+/// What a team, or anyone without one, may use. None allows everything the org has.
+#[derive(Default)]
+struct Policy {
+    models: Option<Arc<Vec<String>>>,
+    tools: Option<Arc<Vec<String>>>,
+}
+
+/// What was set above keys.
 #[derive(Default)]
 struct Rules {
-    models: HashMap<Level, Arc<Vec<String>>>,
-    tools: HashMap<Level, Arc<Vec<String>>>,
+    /// By org, for keys without a team and for teams without a policy.
+    defaults: HashMap<Uuid, Arc<Policy>>,
+    /// By team, where it is not the default.
+    policies: HashMap<Uuid, Arc<Policy>>,
     limits: HashMap<Level, Vec<Arc<Limit>>>,
-    /// The teams of people in an org, as far as anything was given to those teams.
+    /// By team, what each person in it may use for themselves.
+    shares: HashMap<Uuid, Vec<Arc<Limit>>>,
+    /// The teams of people in an org, oldest first.
     teams: HashMap<(Uuid, Uuid), Vec<Uuid>>,
 }
 
 /// An org, team or key, or an org and a person in it.
 type Level = (Uuid, Option<Uuid>);
 
+/// What any of these allows, as one list.
+fn any_of(lists: Vec<Option<Arc<Vec<String>>>>) -> Option<Arc<Vec<String>>> {
+    let mut lists = lists.into_iter().collect::<Option<Vec<_>>>()?;
+    if lists.len() == 1 { lists.pop() } else { Some(Arc::new(lists.iter().flat_map(|l| l.iter().cloned()).collect())) }
+}
+
 impl Rules {
+    /// The models and tools that any of these teams may use. Without a team, the org's default counts.
+    fn allowed(&self, org: Uuid, teams: &[Uuid]) -> (Access, Access) {
+        let default = self.defaults.get(&org);
+        let policies: Vec<&Arc<Policy>> = if teams.is_empty() {
+            default.into_iter().collect()
+        } else {
+            teams.iter().filter_map(|t| self.policies.get(t).or(default)).collect()
+        };
+        let access = |of: fn(&Policy) -> &Option<Arc<Vec<String>>>| {
+            Access(any_of(policies.iter().map(|p| of(p).clone()).collect()).into_iter().collect())
+        };
+        (access(|p| &p.models), access(|p| &p.tools))
+    }
+
     fn apply(&self, k: KeyRow) -> VirtualKey {
+        // One team pays. A personal key from before its owner was in any is paid for by their first, so
+        // nobody gets around a team's budget.
+        let team_id = k.team_id.or_else(|| self.teams.get(&(k.org_id, k.user_id?))?.first().copied());
+        let (mut access, mut tools) = self.allowed(k.org_id, team_id.as_slice());
+        access.0.extend(k.models.map(Arc::new));
+        tools.0.extend(k.tools.map(Arc::new));
         let levels = [
             Some((k.org_id, None)),
-            k.team_id.map(|t| (t, None)),
+            team_id.map(|t| (t, None)),
             k.user_id.map(|u| (k.org_id, Some(u))),
             Some((k.id, None)),
         ];
-        let access = |lists: &HashMap<Level, Arc<Vec<String>>>, own: Option<Vec<String>>| {
-            let above = levels.iter().flatten().filter_map(|l| lists.get(l).cloned());
-            Access(above.chain(own.map(Arc::new)).collect())
-        };
-        let (tool_limits, limits): (Vec<_>, Vec<_>) = levels
-            .iter()
-            .flatten()
-            .filter_map(|l| self.limits.get(l))
-            .flatten()
-            .cloned()
-            .partition(|l| l.metric == Metric::ToolCalls);
-        // A key for a team is that team's. One without a team is as good as its owner.
-        let teams = match (k.team_id, k.user_id) {
-            (Some(t), _) => vec![t],
-            (None, Some(u)) => self.teams.get(&(k.org_id, u)).cloned().unwrap_or_default(),
-            (None, None) => vec![],
-        };
+        let set = levels.iter().flatten().filter_map(|l| self.limits.get(l)).flatten().cloned();
+        let shares = k.user_id.into_iter().flat_map(|u| {
+            team_id.iter().filter_map(|t| self.shares.get(t)).flatten().map(move |l| Arc::new(l.for_person(u)))
+        });
+        let (tool_limits, limits): (Vec<_>, Vec<_>) = set.chain(shares).partition(|l| l.metric == Metric::ToolCalls);
         VirtualKey {
-            who: Who { org: k.org_id, teams: teams.into() },
             id: k.id,
             org_id: k.org_id,
-            team_id: k.team_id,
+            team_id,
             user_id: k.user_id,
             name: k.name.into(),
-            access: access(&self.models, k.models),
-            tools: access(&self.tools, k.tools),
+            access,
+            tools,
             limits: limits.into(),
             tool_limits: tool_limits.into(),
             expires_at: k.expires_at,
@@ -407,17 +436,13 @@ impl Snapshot {
         .await?;
         let orgs: Vec<(Uuid, bool, bool)> =
             sqlx::query_as("select id, log_content, log_headers from orgs").fetch_all(&mut *tx).await?;
-        // Everyone who has a list of models or tools: orgs, teams, and people within an org.
-        type Lists = (Uuid, Option<Uuid>, Option<Vec<String>>, Option<Vec<String>>);
-        let lists: Vec<Lists> = sqlx::query_as(
-            "select id, null::uuid, models, tools from orgs where num_nonnulls(models, tools) > 0
-             union all select id, null, models, tools from teams where num_nonnulls(models, tools) > 0
-             union all select org_id, user_id, models, tools from org_members where num_nonnulls(models, tools) > 0",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
+        type PolicyRow = (Uuid, Uuid, bool, Option<Vec<String>>, Option<Vec<String>>);
+        let policies: Vec<PolicyRow> =
+            sqlx::query_as("select id, org_id, is_default, models, tools from policies").fetch_all(&mut *tx).await?;
+        let team_policies: Vec<(Uuid, Uuid)> =
+            sqlx::query_as("select id, policy_id from teams where policy_id is not null").fetch_all(&mut *tx).await?;
         let limits: Vec<LimitRow> = sqlx::query_as(
-            "select l.id, l.org_id, l.team_id, l.user_id, l.key_id, l.metric, l.period, l.amount, l.strict,
+            "select l.id, l.org_id, l.team_id, l.user_id, l.key_id, l.metric, l.period, l.amount, l.strict, l.per_person,
                 coalesce(k.name, t.name, nullif(u.name, ''), u.email, o.name) as owner
              from limits l join orgs o on o.id = l.org_id left join teams t on t.id = l.team_id
              left join users u on u.id = l.user_id left join virtual_keys k on k.id = l.key_id",
@@ -434,22 +459,21 @@ impl Snapshot {
             sqlx::query_as("select server_id, definition::text as definition from mcp_tools order by name")
                 .fetch_all(&mut *tx)
                 .await?;
-        let grants: Vec<(Uuid, Uuid, Option<Uuid>)> =
-            sqlx::query_as("select coalesce(provider_id, route_id, server_id), org_id, team_id from grants")
+        let grants: Vec<(Uuid, Uuid)> =
+            sqlx::query_as("select coalesce(provider_id, route_id, server_id), org_id from grants order by org_id")
                 .fetch_all(&mut *tx)
                 .await?;
-        let members: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
-            "select org_id, user_id, team_id from team_members where team_id in (select team_id from grants)",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
+        let members: Vec<(Uuid, Uuid, Uuid)> =
+            sqlx::query_as("select org_id, user_id, team_id from team_members order by team_id")
+                .fetch_all(&mut *tx)
+                .await?;
         tx.commit().await?;
 
-        let mut places: HashMap<Uuid, Vec<Place>> = HashMap::new();
-        for (id, org_id, team_id) in grants {
-            places.entry(id).or_default().push(Place { org_id, team_id });
+        let mut given: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for (id, org) in grants {
+            given.entry(id).or_default().push(org);
         }
-        let mut used_by = |id, everyone| UsedBy { everyone, places: places.remove(&id).unwrap_or_default() };
+        let mut used_by = |id, everyone| UsedBy { everyone, orgs: given.remove(&id).unwrap_or_default() };
         let mut snap = Snapshot { version, ..Default::default() };
         let mut provider_keys = group(provider_keys, |k| k.provider_id);
         let mut models = group(models, |m| m.provider_id);
@@ -531,21 +555,31 @@ impl Snapshot {
             }
         }
         let mut rules = Rules::default();
-        for (id, user, models, tools) in lists {
-            rules.models.extend(models.map(|m| ((id, user), Arc::new(m))));
-            rules.tools.extend(tools.map(|t| ((id, user), Arc::new(t))));
+        let mut by_policy = HashMap::new();
+        for (id, org, is_default, models, tools) in policies {
+            let policy = Arc::new(Policy { models: models.map(Arc::new), tools: tools.map(Arc::new) });
+            if is_default {
+                rules.defaults.insert(org, policy.clone());
+            }
+            by_policy.insert(id, policy);
         }
+        rules.policies = team_policies.into_iter().filter_map(|(t, p)| Some((t, by_policy.get(&p)?.clone()))).collect();
         for (org, user, team) in members {
             rules.teams.entry((org, user)).or_default().push(team);
         }
         snap.has_limits = !limits.is_empty();
         for row in limits {
+            let share = row.team_id.filter(|_| row.per_person);
             let owner = match row.user_id {
                 Some(user) => (row.org_id, Some(user)),
                 None => (row.key_id.or(row.team_id).unwrap_or(row.org_id), None),
             };
             if let Some(limit) = Limit::from_row(row) {
-                rules.limits.entry(owner).or_default().push(Arc::new(limit));
+                match share {
+                    Some(team) => rules.shares.entry(team).or_default(),
+                    None => rules.limits.entry(owner).or_default(),
+                }
+                .push(Arc::new(limit));
             }
         }
         for mut k in keys {
@@ -567,11 +601,11 @@ impl Snapshot {
 
     /// A person without a key, on the chat page. It is as if they had a personal key with no
     /// restrictions of its own. Their id stands in for the key's.
-    pub fn person(&self, org_id: Uuid, user: Uuid, name: String) -> VirtualKey {
+    pub fn person(&self, org_id: Uuid, team_id: Option<Uuid>, user: Uuid, name: String) -> VirtualKey {
         self.rules.apply(KeyRow {
             id: user,
             org_id,
-            team_id: None,
+            team_id,
             user_id: Some(user),
             name,
             models: None,
@@ -585,15 +619,34 @@ impl Snapshot {
         self.orgs.get(&id).copied().unwrap_or_default()
     }
 
-    /// Anyone at all in an org: what this may use, someone there may use.
-    pub fn anyone_in(&self, org: Uuid) -> Who {
-        let given = self.providers.iter().map(|p| &p.used_by).chain(self.routes.iter().map(|r| &r.used_by));
-        let places = given.chain(self.mcp.iter().map(|s| &s.used_by)).flat_map(|u| &u.places);
-        Who { org, teams: places.filter(|p| p.org_id == org).filter_map(|p| p.team_id).collect() }
+    /// The models and tools someone can reach, with whichever of their teams paying.
+    pub fn reach(&self, org: Uuid, user: Uuid) -> (Access, Access) {
+        self.rules.allowed(org, self.rules.teams.get(&(org, user)).map_or(&[], |t| t))
     }
 
-    pub fn mcp_for<'a>(&'a self, who: &'a Who) -> impl Iterator<Item = &'a Arc<Server>> {
-        visible(&self.mcp, who)
+    /// A key that is not there yet, to tell what it could use.
+    pub fn key_for(&self, org_id: Uuid, team_id: Option<Uuid>, user_id: Option<Uuid>) -> VirtualKey {
+        let id = Uuid::nil();
+        let (name, key_hash) = (String::new(), vec![]);
+        self.rules.apply(KeyRow {
+            id,
+            org_id,
+            team_id,
+            user_id,
+            name,
+            models: None,
+            tools: None,
+            key_hash,
+            expires_at: None,
+        })
+    }
+
+    pub fn providers_for(&self, org: Uuid) -> impl Iterator<Item = &Arc<Provider>> {
+        visible(&self.providers, org)
+    }
+
+    pub fn mcp_for(&self, org: Uuid) -> impl Iterator<Item = &Arc<Server>> {
+        visible(&self.mcp, org)
     }
 
     pub fn mcp_server(&self, id: Uuid) -> Option<&Arc<Server>> {
@@ -601,12 +654,12 @@ impl Snapshot {
     }
 
     /// What a key may ask for: route names, then `(provider, model)` pairs.
-    pub fn models_for<'a>(&'a self, who: &'a Who, access: &Access) -> (Vec<&'a str>, Vec<(&'a str, &'a str)>) {
-        let routes = visible(&self.routes, who)
-            .filter(|r| access.narrow(who, Some(&r.name), &r.route).is_some())
+    pub fn models_for(&self, org: Uuid, access: &Access) -> (Vec<&str>, Vec<(&str, &str)>) {
+        let routes = visible(&self.routes, org)
+            .filter(|r| access.narrow(org, Some(&r.name), &r.route).is_some())
             .map(|r| r.name.as_str())
             .collect();
-        let models = visible(&self.providers, who)
+        let models = visible(&self.providers, org)
             .flat_map(|p| p.models.iter().map(|m| (p.name.as_str(), m.as_str())))
             .filter(|(p, m)| access.allows(None, p, m))
             .collect();
@@ -615,32 +668,28 @@ impl Snapshot {
 
     /// Routes come first. Otherwise `provider/model` picks the provider and accepts any model
     /// name, listed or not, and a bare model name goes to the first provider that lists it.
-    pub fn resolve(&self, who: &Who, access: &Access, model: &str) -> Result<Arc<Route>, NoRoute> {
-        if let Some(r) = closest(self.routes.iter().filter(|r| r.name == model), who) {
-            return access.narrow(who, Some(model), &r.route).ok_or(NoRoute::NotAllowed);
+    pub fn resolve(&self, org: Uuid, access: &Access, model: &str) -> Result<Arc<Route>, NoRoute> {
+        if let Some(r) = closest(self.routes.iter().filter(|r| r.name == model), org) {
+            return access.narrow(org, Some(model), &r.route).ok_or(NoRoute::NotAllowed);
         }
         let prefixed = model
             .split_once('/')
             .filter(|(_, rest)| !rest.is_empty())
-            .and_then(|(name, rest)| Some((pick(self.by_name.get(name), who, |_| true)?, rest)));
+            .and_then(|(name, rest)| Some((pick(self.by_name.get(name), org, |_| true)?, rest)));
         // For a bare name, prefer a provider the key may use over an older one that it may not.
         let bare = || {
             let list = self.by_model.get(model);
-            let found = pick(list, who, |p| access.allows(None, &p.name, model)).or_else(|| pick(list, who, |_| true));
+            let found = pick(list, org, |p| access.allows(None, &p.name, model)).or_else(|| pick(list, org, |_| true));
             Some((found?, model))
         };
         let (provider, model) = prefixed.or_else(bare).ok_or(NoRoute::Unknown)?;
         let target = Target { provider: provider.clone(), model: model.into(), weight: 1 };
-        access.narrow(who, None, &Arc::new(Route { tiers: vec![vec![target]] })).ok_or(NoRoute::NotAllowed)
+        access.narrow(org, None, &Arc::new(Route { tiers: vec![vec![target]] })).ok_or(NoRoute::NotAllowed)
     }
 }
 
-fn pick<'a>(
-    list: Option<&'a Vec<Arc<Provider>>>,
-    who: &Who,
-    ok: impl Fn(&Provider) -> bool,
-) -> Option<&'a Arc<Provider>> {
-    closest(list?.iter().filter(|p| ok(p)), who)
+fn pick(list: Option<&Vec<Arc<Provider>>>, org: Uuid, ok: impl Fn(&Provider) -> bool) -> Option<&Arc<Provider>> {
+    closest(list?.iter().filter(|p| ok(p)), org)
 }
 
 #[cfg(test)]
@@ -664,6 +713,54 @@ mod tests {
     }
 
     #[test]
+    fn one_team_pays_and_keys_narrow() {
+        let list = |l: &[&str]| Some(Arc::new(l.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        let policy = |models| Arc::new(Policy { models, tools: list(&[]) });
+        let (org, user) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let [a, b, plain] = [11, 12, 13].map(Uuid::from_u128);
+        let mut rules = Rules::default();
+        rules.defaults.insert(org, policy(list(&["d/*"])));
+        rules.policies.insert(a, policy(list(&["a/*"])));
+        rules.policies.insert(b, policy(None));
+        let may = |rules: &Rules, team_id, user_id, own: Option<&[&str]>| {
+            let models = own.map(|l| l.iter().map(|s| s.to_string()).collect());
+            let (name, key_hash) = (String::new(), vec![]);
+            let k = KeyRow {
+                id: org,
+                org_id: org,
+                team_id,
+                user_id,
+                name,
+                models,
+                tools: None,
+                key_hash,
+                expires_at: None,
+            };
+            let k = rules.apply(k);
+            assert!(!k.tools.permits("x/y"));
+            ["a/m", "d/m", "x/m"].into_iter().filter(|m| k.access.permits(m)).collect::<String>()
+        };
+        assert_eq!(may(&rules, None, None, None), "d/m");
+        assert_eq!(may(&rules, None, Some(user), None), "d/m", "nobody's team");
+        assert_eq!(
+            (may(&rules, Some(a), None, None), may(&rules, Some(plain), None, None)),
+            ("a/m".into(), "d/m".into())
+        );
+        rules.teams.insert((org, user), vec![a, plain]);
+        assert_eq!(may(&rules, None, Some(user), None), "a/m", "the first pays unless another is chosen");
+        assert_eq!(may(&rules, Some(plain), Some(user), Some(&["d/*", "x/*"])), "d/m");
+        let reached = |rules: &Rules| {
+            let all = rules.allowed(org, &rules.teams[&(org, user)]).0;
+            ["a/m", "d/m", "x/m"].into_iter().filter(|m| all.permits(m)).collect::<String>()
+        };
+        assert_eq!(reached(&rules), "a/md/m");
+        assert_eq!(may(&rules, Some(a), Some(user), None), "a/m");
+        rules.teams.insert((org, user), vec![a, b]);
+        assert_eq!(reached(&rules), "a/md/mx/m");
+        assert_eq!(may(&Rules::default(), None, None, None), "", "without a policy there is nothing");
+    }
+
+    #[test]
     fn every_level_must_allow_a_model() {
         let level = |l: &[&str]| Arc::new(l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let target = |name: &str| Target {
@@ -671,16 +768,16 @@ mod tests {
             model: "m".into(),
             weight: 1,
         };
-        let who = Who::default();
+        let who = Uuid::nil();
         let route = Arc::new(Route { tiers: vec![vec![target("a")], vec![target("b")]] });
         let access = Access(vec![level(&["a/*", "b/*"]), level(&["b/m"])]);
-        let left = access.narrow(&who, Some("fast"), &route).unwrap();
+        let left = access.narrow(who, Some("fast"), &route).unwrap();
         assert_eq!((left.tiers[0].len(), left.tiers[1].len()), (0, 1));
         // Allowing the route's name at one level does not lift the other level's list.
         let access = Access(vec![level(&["fast"]), level(&["c/*"])]);
-        assert!(access.narrow(&who, Some("fast"), &route).is_none());
-        assert!(Access(vec![level(&["fast"])]).narrow(&who, Some("fast"), &route).is_some());
-        assert!(Access(vec![level(&["fast"])]).narrow(&who, None, &route).is_none());
-        assert!(Access(vec![level(&[])]).narrow(&who, Some("fast"), &route).is_none(), "an empty list allows nothing");
+        assert!(access.narrow(who, Some("fast"), &route).is_none());
+        assert!(Access(vec![level(&["fast"])]).narrow(who, Some("fast"), &route).is_some());
+        assert!(Access(vec![level(&["fast"])]).narrow(who, None, &route).is_none());
+        assert!(Access(vec![level(&[])]).narrow(who, Some("fast"), &route).is_none(), "an empty list allows nothing");
     }
 }

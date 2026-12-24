@@ -41,12 +41,11 @@
 {#if notice}<p class="warning mb-4" role="status">{notice}</p>{/if}
 <div class="panel relative overflow-x-auto">
 	<table class="w-full">
-		<thead><tr><th>Name</th><th class="text-right">People</th><th class="text-right">Teams</th><th class="text-right">Cost this month</th><th>Models</th><th>Limits</th><th><span class="sr-only">Actions</span></th></tr></thead>
+		<thead><tr><th>Name</th><th class="text-right">People</th><th class="text-right">Teams</th><th class="text-right">Cost this month</th><th>Limits</th><th><span class="sr-only">Actions</span></th></tr></thead>
 		<tbody class="tabular-nums">
 			{#each data.orgs as o (o.id)}
 				<tr>
 					<td class="font-medium">{o.name}</td><td class="text-right">{o.people}</td><td class="text-right">{o.teams}</td><td class="text-right">{money(o.cost_nanos)}</td>
-					<td class="text-muted">{o.models ? `${o.models.length} allowed` : 'All'}</td>
 					<td><LimitUse limits={o.limits} /></td>
 					<td class="text-right whitespace-nowrap">
 						<button class="icon-btn" onclick={() => (editing = o)} aria-label="Edit {o.name}" title="Edit"><Pencil size={16} /></button>
@@ -69,7 +68,7 @@
 	</Modal>
 {/if}
 {#if editing}
-	<AccessForm title="Edit {editing.name}" path="/orgs/{editing.id}" name={editing.name} access={editing} above="Everything shared with this organization" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
+	<AccessForm title="Edit {editing.name}" path="/orgs/{editing.id}" name={editing.name} limits={editing.limits} onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
 {/if}
 {#if removing}
 	<Confirm title="Delete {removing.name}?" text="Its teams and keys are deleted, and apps using its keys lose access right away. People keep their accounts. Providers, routes and MCP servers that only it could use are kept, but nobody can use them until you choose who may." action="Delete organization" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />

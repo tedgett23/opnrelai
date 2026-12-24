@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { onDestroy, onMount, tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { api, chatReply, count, message, money, type Chat, type ChatFile, type ChatMessage, type ChatOptions } from '#lib/api.ts';
 	import { MAX_FILES, readFile } from '#lib/files.ts';
 	import Copy from '#lib/components/Copy.svelte';
@@ -12,6 +12,7 @@
 	import Files from './Files.svelte';
 	import History from './History.svelte';
 	import ModelPicker from './ModelPicker.svelte';
+	import TeamPicker from './TeamPicker.svelte';
 	import ThinkingPicker from './ThinkingPicker.svelte';
 	import ToolPicker from './ToolPicker.svelte';
 	import type { PageProps } from './$types';
@@ -26,7 +27,7 @@
 			return [];
 		}
 	};
-	const MODELS = 'opnrelai-chat-models', SERVERS = 'opnrelai-chat-servers';
+	const MODELS = 'opnrelai-chat-models', SERVERS = 'opnrelai-chat-servers', TEAM = 'opnrelai-chat-team';
 	let recent = $state(read(MODELS));
 
 	let options = $state<ChatOptions | null>(null), problem = $state('');
@@ -45,14 +46,30 @@
 	const known = $derived(options?.models.find((m) => m.id === model));
 	const usable = $derived(options?.servers.filter((s) => s.connected && s.tools > 0).map((s) => s.name) ?? []);
 
-	onMount(async () => {
+	/** Which team pays, for people in several. It decides what there is to choose from. */
+	let team = $state<string | null>(null), loads = 0;
+	async function payer(wanted: string | null | undefined, picked = false) {
+		const load = ++loads;
+		if (options && (options.teams.length < 2 || !wanted || options.team === wanted)) return void (team = options.team);
+		team = wanted ?? null;
 		try {
-			options = await api<ChatOptions>('/chats/options');
-			if (!model) model = usual();
+			const got = await api<ChatOptions>(`/chats/options${wanted ? `?team=${wanted}` : ''}`);
+			if (load !== loads) return;
+			options = got;
+			team = got.team;
+			problem = '';
+			// What the other team could use may not be there for this one.
+			if (!model || (picked && !got.models.some((m) => m.id === model))) model = usual();
+			if (effort && !known?.thinking?.levels.includes(effort)) effort = null;
 		} catch (e) {
-			problem = message(e);
+			if (load === loads) problem = message(e);
 		}
-	});
+	}
+	function pay(wanted: string) {
+		localStorage.setItem(TEAM, JSON.stringify([wanted]));
+		payer(wanted, true);
+		box.focus();
+	}
 	/** A route is an administrator's own pick. Without one, any guess among hundreds of models would be a bad one. */
 	function usual() {
 		const all = options?.models ?? [];
@@ -76,6 +93,7 @@
 			if (chat && chat.id === id) return;
 			reset();
 			if (chat) open(chat);
+			payer(chat?.team_id ?? read(TEAM)[0]);
 		});
 	});
 	function reset() {
@@ -128,6 +146,7 @@
 	async function start(temp = false) {
 		if (page.url.pathname !== '/chat') await goto('/chat');
 		reset();
+		payer(read(TEAM)[0]);
 		temporary = temp;
 	}
 
@@ -150,7 +169,7 @@
 		let accepted = false;
 		const chosen = servers.filter((s) => usable.includes(s));
 		try {
-			const events = await chatReply({ chat: id, temporary, messages: temporary ? before : [], model, effort, servers: chosen, allowed, today, ...what }, mine.signal);
+			const events = await chatReply({ chat: id, temporary, messages: temporary ? before : [], model, team, effort, servers: chosen, allowed, today, ...what }, mine.signal);
 			accepted = true;
 			recent = [model, ...recent.filter((r) => r !== model)].slice(0, 5);
 			localStorage.setItem(MODELS, JSON.stringify(recent));
@@ -347,6 +366,7 @@
 		{#if dragging}<div class="pointer-events-none absolute inset-2 z-10 grid place-items-center rounded-2xl border-2 border-dashed border-accent bg-tint/90 font-medium text-accent">Drop files to attach them</div>{/if}
 		<header class="flex items-center gap-1 border-b border-line px-2 py-2 md:px-4">
 			{#if options}<ModelPicker models={options.models} {recent} bind:open={choosing} value={model} onpick={pick} />{/if}
+			{#if options && options.teams.length > 1}<TeamPicker teams={options.teams} value={team} onpick={pay} />{/if}
 			<div class="ml-auto flex shrink-0 items-center gap-1">
 				{#if used}
 					<button class={['flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs hover:bg-page', full !== null && full >= 80 ? 'text-warn' : 'text-muted']} title={contextHint} aria-label={contextHint} onclick={() => (showContext = true)}>

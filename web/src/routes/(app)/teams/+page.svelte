@@ -60,14 +60,14 @@
 {#if data.teams.length}
 	<div class="panel relative overflow-x-auto">
 		<table class="w-full">
-			<thead><tr><th>Name</th><th>People</th><th>Keys</th><th>Models</th><th>Limits</th><th><span class="sr-only">Actions</span></th></tr></thead>
+			<thead><tr><th>Name</th><th>People</th><th>Keys</th><th>Access policy</th><th>Limits</th><th><span class="sr-only">Actions</span></th></tr></thead>
 			<tbody>
 				{#each data.teams as t (t.id)}
 					<tr>
 						<td class="font-medium">{t.name}</td>
 						<td class="tabular-nums">{t.members.length}</td>
 						<td class="tabular-nums">{t.keys}</td>
-						<td class="text-muted">{t.models ? `${t.models.length} allowed` : 'All'}</td>
+						<td class="text-muted">{t.policy ?? data.policies.find((p) => p.is_default)?.name ?? 'Default'}</td>
 						<td><LimitUse limits={t.limits} /></td>
 						<td class="text-right whitespace-nowrap">
 							{#if manages(t)}<button class="icon-btn" onclick={() => { error = ''; openId = t.id; }} aria-label="People in {t.name}" title="People"><UsersRound size={16} /></button>{/if}
@@ -112,7 +112,7 @@
 	</Modal>
 {/if}
 {#if editing}
-	<AccessForm title="Edit {editing.name}" path="/teams/{editing.id}" name={data.me.can('people') ? editing.name : undefined} access={editing} above="Everything shared with this team" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
+	<AccessForm title="Edit {editing.name}" path="/teams/{editing.id}" name={data.me.can('people') ? editing.name : undefined} limits={editing.limits} team={{ policy_id: editing.policy_id, policies: data.policies }} onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
 {/if}
 {#if removing}
 	<Confirm title="Delete {removing.name}?" text={removing.keys ? `Its keys are deleted too (${removing.keys}), so apps using them lose access right away. Logs are kept.` : 'Its people stay in the organization, and logs are kept.'} action="Delete team" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />

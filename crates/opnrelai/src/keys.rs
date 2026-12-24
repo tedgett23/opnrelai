@@ -1,4 +1,4 @@
-//! Virtual keys, and the models and limits that can be set on keys, teams, people and orgs.
+//! Virtual keys, and the limits that can be set on keys, teams, people and orgs.
 use crate::{
     access::{Member, Perm, audit},
     admin::{Result, saved},
@@ -19,15 +19,15 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 /// Selects the limits of one owner as JSON, with what has been used in the current period.
-/// `$cond` picks them out of `limits l`.
+/// `$cond` picks them out of `limits l`. One for each person shows whoever used the most.
 macro_rules! limits_json {
     ($cond:literal) => {
         concat!(
             "(select coalesce(jsonb_agg(jsonb_build_object('metric', l.metric, 'period', l.period, 'amount', l.amount,
-                'strict', l.strict, 'used', coalesce(u.used, 0)) order by l.metric, l.amount), '[]')
-              from limits l left join limit_usage u
-                on u.limit_id = l.id and u.window_start = date_trunc(l.period, now(), 'UTC')
-              where ",
+                'strict', l.strict, 'per_person', l.per_person, 'used', coalesce((select max(u.used) from limit_usage u
+                    where u.limit_id = l.id and u.window_start = date_trunc(l.period, now(), 'UTC')), 0))
+                order by l.metric, l.amount), '[]')
+              from limits l where ",
             $cond,
             ")"
         )
@@ -42,6 +42,15 @@ pub struct LimitEdit {
     amount: i64,
     #[serde(default)]
     strict: bool,
+    /// Only for teams: each person in it gets this much, instead of all of them together.
+    #[serde(default)]
+    per_person: bool,
+}
+
+impl LimitEdit {
+    fn same_kind(&self, o: &Self) -> bool {
+        (&self.metric, &self.period, self.per_person) == (&o.metric, &o.period, o.per_person)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -60,14 +69,17 @@ pub async fn save_limits(tx: &mut PgConnection, org: Uuid, owner: Owner, limits:
         if l.amount <= 0 {
             return Err(ApiError::Invalid("Limits must be more than zero. To block a key, switch it off".into()));
         }
-        if limits[..i].iter().any(|o| o.metric == l.metric && o.period == l.period) {
+        if l.per_person && owner.team.is_none() {
+            return Err(ApiError::Invalid("Only a team can have limits for each person".into()));
+        }
+        if limits[..i].iter().any(|o| o.same_kind(l)) {
             return Err(ApiError::Invalid(format!("There are two limits on {} per {}", l.metric, l.period)));
         }
     }
-    let kept: Vec<String> = limits.iter().map(|l| format!("{} {}", l.metric, l.period)).collect();
+    let kept: Vec<String> = limits.iter().map(|l| format!("{} {} {}", l.metric, l.period, l.per_person)).collect();
     sqlx::query(
         "delete from limits where org_id = $1 and team_id is not distinct from $2 and user_id is not distinct from $3
-         and key_id is not distinct from $4 and metric || ' ' || period <> all($5)",
+         and key_id is not distinct from $4 and metric || ' ' || period || ' ' || per_person::text <> all($5)",
     )
     .bind(org)
     .bind(owner.team)
@@ -78,9 +90,9 @@ pub async fn save_limits(tx: &mut PgConnection, org: Uuid, owner: Owner, limits:
     .await?;
     for l in limits {
         sqlx::query(
-            "insert into limits (id, org_id, team_id, user_id, key_id, metric, period, amount, strict)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             on conflict (org_id, team_id, user_id, key_id, metric, period)
+            "insert into limits (id, org_id, team_id, user_id, key_id, metric, period, amount, strict, per_person)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             on conflict (org_id, team_id, user_id, key_id, metric, period, per_person)
              do update set amount = excluded.amount, strict = excluded.strict",
         )
         .bind(Uuid::now_v7())
@@ -92,6 +104,7 @@ pub async fn save_limits(tx: &mut PgConnection, org: Uuid, owner: Owner, limits:
         .bind(&l.period)
         .bind(l.amount)
         .bind(l.strict)
+        .bind(l.per_person)
         .execute(&mut *tx)
         .await?;
     }
@@ -156,14 +169,17 @@ pub struct KeyView {
 }
 
 const KEY_SELECT: &str = concat!(
-    "select k.id, k.name, k.key_hint, k.enabled, k.expires_at, k.created_at, k.team_id, t.name as team, k.user_id,
+    "select k.id, k.name, k.key_hint, k.enabled, k.expires_at, k.created_at, t.id as team_id, t.name as team, k.user_id,
         coalesce(nullif(u.name, ''), u.email) as owner, k.models, k.tools, ",
     limits_json!("l.key_id = k.id"),
     " as limits,
         k.key_enc is not null and o.show_keys and (k.user_id is null or k.user_id = $4) as viewable
-     from virtual_keys k join orgs o on o.id = k.org_id left join teams t on t.id = k.team_id left join users u on u.id = k.user_id
+     from virtual_keys k join orgs o on o.id = k.org_id left join users u on u.id = k.user_id
+        -- as in the snapshot, a personal key without a team is paid for by its owner's first
+        left join teams t on t.id = coalesce(k.team_id, (select m.team_id from team_members m
+            where m.org_id = k.org_id and m.user_id = k.user_id order by m.team_id limit 1))
      where k.org_id = $1 and ($2::uuid is null or k.id = $2)
-       and ($3 or k.user_id = $4 or k.team_id = any($5))
+       and ($3 or k.user_id = $4 or t.id = any($5))
      order by k.created_at desc, k.id"
 );
 
@@ -199,6 +215,7 @@ fn key_name(name: &str) -> Result<&str> {
 pub struct NewKey {
     name: String,
     expires_at: Option<DateTime<Utc>>,
+    /// Whose key it is, or who pays for a personal one.
     team_id: Option<Uuid>,
     /// Belongs to the caller, and goes when they leave.
     #[serde(default)]
@@ -218,16 +235,15 @@ pub async fn create(
     if req.expires_at.is_some_and(|t| t <= Utc::now()) {
         return Err(ApiError::Invalid("The expiry date must be in the future".into()));
     }
-    if req.personal {
+    let team = if req.personal {
         if !m.actor.orgs.contains_key(&m.org) {
             return Err(ApiError::Invalid("Join this organization to have a personal key in it".into()));
         }
-        if req.team_id.is_some_and(|t| !m.actor.teams.contains_key(&t)) {
-            return Err(ApiError::Invalid("Join this team to have a personal key in it".into()));
-        }
+        m.paying_team(&state, req.team_id).await?
     } else {
         m.need_for(Perm::Keys, req.team_id)?;
-    }
+        req.team_id
+    };
     let secret = crypto::new_virtual_key();
     let hint = format!("{}…{}", crypto::VIRTUAL_KEY_PREFIX, &secret[secret.len() - 4..]);
     let id = Uuid::now_v7();
@@ -244,7 +260,7 @@ pub async fn create(
     )
     .bind(id)
     .bind(m.org)
-    .bind(req.team_id)
+    .bind(team)
     .bind(req.personal.then_some(m.actor.user.id))
     .bind(name)
     .bind(req.models.map(check_models).transpose()?)
@@ -287,6 +303,8 @@ pub async fn reveal(State(state): State<AppState>, m: Member, Path(id): Path<Uui
 pub struct EditKey {
     name: Option<String>,
     enabled: Option<bool>,
+    /// Has another of the owner's teams pay for a personal key.
+    team_id: Option<Uuid>,
     #[serde(default, deserialize_with = "present")]
     models: Models,
     #[serde(default, deserialize_with = "present")]
@@ -301,12 +319,20 @@ pub async fn update(
     Json(req): Json<EditKey>,
 ) -> Result<Json<KeyView>> {
     let key = find(&state, &m, id).await?;
-    // Owners may rename or pause their key, but not lift what an administrator put on it.
-    if req.models.is_some() || req.tools.is_some() || req.limits.is_some() {
+    // People decide about their own keys, as they could also make a new one. What they may not go
+    // beyond is set on their team or themselves.
+    let own = key.user_id == Some(m.actor.user.id);
+    if !own && (req.models.is_some() || req.tools.is_some() || req.limits.is_some()) {
         m.need_for(Perm::Limits, key.team_id)?;
     }
-    if key.user_id != Some(m.actor.user.id) && (req.name.is_some() || req.enabled.is_some()) {
+    if !own && (req.name.is_some() || req.enabled.is_some()) {
         m.need_for(Perm::Keys, key.team_id)?;
+    }
+    if req.team_id.is_some() {
+        if !own {
+            return Err(ApiError::Forbidden("Only its owner can choose which team pays for a personal key"));
+        }
+        m.paying_team(&state, req.team_id).await?;
     }
     let name = req.name.as_deref().map(key_name).transpose()?;
     let mut details = json!({});
@@ -317,10 +343,14 @@ pub async fn update(
     if let Some(e) = req.enabled {
         details["enabled"] = e.into();
     }
+    if let Some(t) = req.team_id {
+        details["team_id"] = json!(t);
+    }
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "update virtual_keys set name = coalesce($2, name), enabled = coalesce($3, enabled),
-         models = case when $4 then $5 else models end, tools = case when $6 then $7 else tools end where id = $1",
+         models = case when $4 then $5 else models end, tools = case when $6 then $7 else tools end,
+         team_id = coalesce($8, team_id) where id = $1",
     )
     .bind(id)
     .bind(name)
@@ -329,6 +359,7 @@ pub async fn update(
     .bind(req.models.flatten().map(check_models).transpose()?)
     .bind(req.tools.is_some())
     .bind(req.tools.flatten().map(check_models).transpose()?)
+    .bind(req.team_id)
     .execute(&mut *tx)
     .await?;
     if let Some(l) = &req.limits {

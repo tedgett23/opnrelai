@@ -38,7 +38,7 @@
 		custom: ['Base URL', 'http://10.0.0.5:8000/v1', 'Anything that speaks the OpenAI API.']
 	};
 	// svelte-ignore state_referenced_locally
-	let usedBy = $state<UsedBy>(start ? { ...start.used_by, places: [...start.used_by.places] } : limited ? { everyone: false, places: [{ org_id: places[0].id, team_id: null }] } : { everyone: true, places: [] });
+	let usedBy = $state<UsedBy>(start ? { ...start.used_by, orgs: [...start.used_by.orgs] } : limited ? { everyone: false, orgs: [places[0].id] } : { everyone: true, orgs: [] });
 	let kind = $state<Kind>(start?.kind ?? 'openai');
 	let name = $state(start?.name ?? 'openai');
 	let baseUrl = $state(start?.base_url ?? '');

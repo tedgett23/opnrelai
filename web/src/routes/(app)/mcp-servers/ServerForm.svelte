@@ -20,7 +20,7 @@
 		['personal', 'Personal accounts', 'Each person signs in with OAuth']
 	];
 	// svelte-ignore state_referenced_locally
-	let usedBy = $state<UsedBy>(start ? { ...start.used_by, places: [...start.used_by.places] } : limited ? { everyone: false, places: [{ org_id: places[0].id, team_id: null }] } : { everyone: true, places: [] });
+	let usedBy = $state<UsedBy>(start ? { ...start.used_by, orgs: [...start.used_by.orgs] } : limited ? { everyone: false, orgs: [places[0].id] } : { everyone: true, orgs: [] });
 	let name = $state(start?.name ?? ''), url = $state(start?.url ?? '');
 	let auth = $state<McpAuth>(start?.auth ?? 'none');
 	type Row = { n: number; name: string; value: string; stored: boolean };

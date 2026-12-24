@@ -1,4 +1,5 @@
-//! Who may use a provider, route or MCP server: everyone, or some orgs or teams.
+//! Who has a provider, route or MCP server: every org, or some. What people in an org may use of
+//! what it has is up to its policies.
 use crate::{
     access::{Member, Perm},
     admin::Result,
@@ -21,55 +22,25 @@ pub struct UsedBy {
     pub everyone: bool,
     /// Only counts when it is not for everyone. With none, nobody may use it.
     #[serde(default)]
-    pub places: Vec<Place>,
+    pub orgs: Vec<Uuid>,
 }
 
-/// An org, or one team in it.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Place {
-    pub org_id: Uuid,
-    pub team_id: Option<Uuid>,
-}
-
-/// Someone asking: the org they act in, and the teams there that count for them.
-#[derive(Clone, Default)]
-pub struct Who {
-    pub org: Uuid,
-    pub teams: Arc<[Uuid]>,
-}
-
-/// How closely something was given to someone. The first is the closest.
+/// How closely something was given to an org. The first is the closest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Through {
-    Team,
     Org,
     Everyone,
 }
 
 impl UsedBy {
-    pub const EVERYONE: Self = Self { everyone: true, places: vec![] };
+    pub const EVERYONE: Self = Self { everyone: true, orgs: vec![] };
 
-    /// None when they may not use it.
-    pub fn through(&self, who: &Who) -> Option<Through> {
+    /// None when the org does not have it.
+    pub fn through(&self, org: Uuid) -> Option<Through> {
         if self.everyone {
             return Some(Through::Everyone);
         }
-        let here = self.places.iter().filter(|p| p.org_id == who.org);
-        here.filter_map(|p| match p.team_id {
-            None => Some(Through::Org),
-            Some(t) => who.teams.contains(&t).then_some(Through::Team),
-        })
-        .min()
-    }
-
-    /// Without what makes no difference: teams of an org that has it as a whole, and repeats.
-    fn tidy(&self) -> Self {
-        let mut places = if self.everyone { vec![] } else { self.places.clone() };
-        let whole: Vec<Uuid> = places.iter().filter(|p| p.team_id.is_none()).map(|p| p.org_id).collect();
-        places.retain(|p| p.team_id.is_none() || !whole.contains(&p.org_id));
-        places.sort();
-        places.dedup();
-        Self { everyone: self.everyone, places }
+        self.orgs.contains(&org).then_some(Through::Org)
     }
 }
 
@@ -99,7 +70,7 @@ impl Manager {
 
     pub fn sees(&self, owner: Option<Uuid>, used_by: &UsedBy) -> bool {
         let org = self.0.org;
-        self.install() || owner == Some(org) || used_by.everyone || used_by.places.iter().any(|p| p.org_id == org)
+        self.install() || owner == Some(org) || used_by.through(org).is_some()
     }
 
     /// Once it is also for others, it is no longer up to the org that added it.
@@ -116,14 +87,14 @@ impl Manager {
     }
 
     fn within(&self, used_by: &UsedBy) -> bool {
-        !used_by.everyone && used_by.places.iter().all(|p| p.org_id == self.0.org)
+        !used_by.everyone && used_by.orgs.iter().all(|o| *o == self.0.org)
     }
 
     /// Who it should be for, once it is clear that they may decide that.
     pub fn give(&self, to: Option<&UsedBy>) -> Result<UsedBy> {
         match (to, self.org()) {
             (None, None) => Ok(UsedBy::EVERYONE),
-            (None, Some(org_id)) => Ok(UsedBy { everyone: false, places: vec![Place { org_id, team_id: None }] }),
+            (None, Some(org_id)) => Ok(UsedBy { everyone: false, orgs: vec![org_id] }),
             (Some(u), _) if self.install() || self.within(u) => Ok(u.clone()),
             _ => Err(ApiError::Forbidden("Only global admins can share this with other organizations")),
         }
@@ -132,7 +103,7 @@ impl Manager {
     /// Leaves out other orgs, which are none of theirs to know about.
     pub fn narrow(&self, used_by: &mut UsedBy) {
         if !self.install() {
-            used_by.places.retain(|p| p.org_id == self.0.org);
+            used_by.orgs.retain(|o| *o == self.0.org);
         }
     }
 }
@@ -152,15 +123,15 @@ impl<T: Shared> Shared for Arc<T> {
     }
 }
 
-/// The one that was given most closely, and the first of those.
-pub fn closest<'a, T: Shared>(all: impl Iterator<Item = &'a T>, who: &Who) -> Option<&'a T> {
-    all.filter_map(|t| Some((t.used_by().through(who)?, t))).min_by_key(|(through, _)| *through).map(|(_, t)| t)
+/// An org's own comes before the one for everyone. Of several, the first.
+pub fn closest<'a, T: Shared>(all: impl Iterator<Item = &'a T>, org: Uuid) -> Option<&'a T> {
+    all.filter_map(|t| Some((t.used_by().through(org)?, t))).min_by_key(|(through, _)| *through).map(|(_, t)| t)
 }
 
-/// All that someone may use. Of several with the same name, only the closest.
-pub fn visible<'a, T: Shared>(all: &'a [T], who: &'a Who) -> impl Iterator<Item = &'a T> {
+/// All that an org has. Of several with the same name, only the closest.
+pub fn visible<T: Shared>(all: &[T], org: Uuid) -> impl Iterator<Item = &T> {
     all.iter()
-        .filter(move |t| closest(all.iter().filter(|o| o.name() == t.name()), who).is_some_and(|c| std::ptr::eq(c, *t)))
+        .filter(move |t| closest(all.iter().filter(|o| o.name() == t.name()), org).is_some_and(|c| std::ptr::eq(c, *t)))
 }
 
 #[derive(Clone, Copy)]
@@ -183,28 +154,25 @@ impl What {
 
 /// Stores who may use it. Answers with a description for the audit log.
 pub async fn save(tx: &mut PgConnection, what: What, id: Uuid, to: &UsedBy) -> Result<Value> {
-    let (to, (table, column)) = (to.tidy(), what.sql());
+    let (table, column) = what.sql();
+    let mut orgs = if to.everyone { vec![] } else { to.orgs.clone() };
+    orgs.sort();
+    orgs.dedup();
     let sql = format!("update {table} set everyone = $2 where id = $1");
     sqlx::query(AssertSqlSafe(sql)).bind(id).bind(to.everyone).execute(&mut *tx).await?;
     let sql = format!("delete from grants where {column} = $1");
     sqlx::query(AssertSqlSafe(sql)).bind(id).execute(&mut *tx).await?;
-    let (orgs, teams): (Vec<Uuid>, Vec<Option<Uuid>>) = to.places.iter().map(|p| (p.org_id, p.team_id)).unzip();
-    let sql = format!(
-        "insert into grants ({column}, org_id, team_id) select $1, o, t from unnest($2::uuid[], $3::uuid[]) x (o, t)"
-    );
-    sqlx::query(AssertSqlSafe(sql)).bind(id).bind(orgs).bind(teams).execute(&mut *tx).await?;
+    let sql = format!("insert into grants ({column}, org_id) select $1, o from unnest($2::uuid[]) o");
+    sqlx::query(AssertSqlSafe(sql)).bind(id).bind(orgs).execute(&mut *tx).await?;
     if to.everyone {
         return Ok(json!("everyone"));
     }
-    let sql = format!(
-        "select o.name || coalesce(' / ' || t.name, '') from grants g join orgs o on o.id = g.org_id
-         left join teams t on t.id = g.team_id where g.{column} = $1 order by 1"
-    );
+    let sql = format!("select o.name from grants g join orgs o on o.id = g.org_id where g.{column} = $1 order by 1");
     let names: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql)).bind(id).fetch_all(&mut *tx).await?;
     Ok(json!(names))
 }
 
-/// Refuses two things of the same name that are given to the same org or team, as it would not be
+/// Refuses two things of the same name that are given to the same org, as it would not be
 /// clear which is meant. Call this last, after any change to the name or to who may use it.
 pub async fn check_name(tx: &mut PgConnection, what: What, id: Uuid) -> Result<()> {
     let (table, column) = what.sql();
@@ -213,11 +181,11 @@ pub async fn check_name(tx: &mut PgConnection, what: What, id: Uuid) -> Result<(
     let sql = format!(
         "select exists(select 1 from {table} a join {table} b on b.name = a.name and b.id <> a.id where a.id = $1 and (
             a.everyone and b.everyone or exists(select 1 from grants x join grants y
-                on y.org_id = x.org_id and y.team_id is not distinct from x.team_id
+                on y.org_id = x.org_id
                 where x.{column} = a.id and y.{column} = b.id)))"
     );
     if sqlx::query_scalar(AssertSqlSafe(sql)).bind(id).fetch_one(&mut *tx).await? {
-        return Err(ApiError::Conflict("Some of the same people already have one with that name".into()));
+        return Err(ApiError::Conflict("Some of the same organizations already have one with that name".into()));
     }
     Ok(())
 }
@@ -253,50 +221,18 @@ mod tests {
         }
     }
 
-    fn id(n: u128) -> Uuid {
-        Uuid::from_u128(n)
-    }
-    fn only(places: &[(u128, u128)]) -> UsedBy {
-        let place = |&(org, team): &(u128, u128)| Place { org_id: id(org), team_id: (team > 0).then(|| id(team)) };
-        UsedBy { everyone: false, places: places.iter().map(place).collect() }
-    }
-    fn who(org: u128, teams: &[u128]) -> Who {
-        Who { org: id(org), teams: teams.iter().map(|t| id(*t)).collect() }
+    fn only(orgs: &[u128]) -> UsedBy {
+        UsedBy { everyone: false, orgs: orgs.iter().map(|o| Uuid::from_u128(*o)).collect() }
     }
 
     #[test]
-    fn things_reach_who_they_were_given_to() {
-        // All of org 1, and only team 21 of org 2.
-        let u = only(&[(1, 0), (2, 21)]);
-        assert_eq!(u.through(&who(1, &[])), Some(Through::Org));
-        assert_eq!(u.through(&who(2, &[21, 22])), Some(Through::Team));
-        assert_eq!(u.through(&who(2, &[22])), None);
-        assert_eq!(u.through(&who(2, &[])), None);
-        assert_eq!(u.through(&who(3, &[21])), None);
-        assert_eq!(only(&[]).through(&who(1, &[])), None);
-        assert_eq!(UsedBy::EVERYONE.through(&who(3, &[])), Some(Through::Everyone));
-    }
-
-    #[test]
-    fn the_closest_of_a_name_wins() {
-        let all = [
-            Thing("x", UsedBy::EVERYONE),
-            Thing("x", only(&[(1, 0)])),
-            Thing("x", only(&[(1, 11)])),
-            Thing("x", only(&[(1, 12)])),
-            Thing("y", only(&[(2, 0)])),
-        ];
-        let seen = |w: Who| {
-            visible(&all, &w).map(|t| all.iter().position(|a| std::ptr::eq(a, t)).unwrap()).collect::<Vec<_>>()
+    fn an_orgs_own_comes_first() {
+        let all =
+            [Thing("x", UsedBy::EVERYONE), Thing("x", only(&[1])), Thing("y", only(&[2, 3])), Thing("z", only(&[]))];
+        let seen = |org| {
+            let seen = visible(&all, Uuid::from_u128(org));
+            seen.map(|t| all.iter().position(|a| std::ptr::eq(a, t)).unwrap()).collect::<Vec<_>>()
         };
-        assert_eq!(seen(who(1, &[12, 11])), [2], "the first, when both are as close");
-        assert_eq!(seen(who(1, &[])), [1]);
-        assert_eq!(seen(who(2, &[])), [0, 4]);
-    }
-
-    #[test]
-    fn what_makes_no_difference_is_dropped() {
-        assert_eq!(only(&[(2, 21), (1, 11), (1, 0), (2, 21)]).tidy(), only(&[(1, 0), (2, 21)]));
-        assert_eq!(UsedBy { everyone: true, ..only(&[(1, 0)]) }.tidy(), UsedBy::EVERYONE);
+        assert_eq!((seen(1), seen(2), seen(4)), (vec![1], vec![0, 2], vec![0]));
     }
 }

@@ -75,10 +75,10 @@ fn check_member(m: &Member) -> Result<()> {
     Err(ApiError::Forbidden("Join this organization to chat in it"))
 }
 
-fn key_for(snap: &Snapshot, m: &Member) -> VirtualKey {
+fn key_for(snap: &Snapshot, m: &Member, team: Option<Uuid>) -> VirtualKey {
     let user = &m.actor.user;
     let name = if user.name.is_empty() { &user.email } else { &user.name };
-    snap.person(m.org, user.id, format!("Chat ({name})"))
+    snap.person(m.org, team, user.id, format!("Chat ({name})"))
 }
 
 // ---- What there is to choose from ----
@@ -105,7 +105,7 @@ fn can_chat(model: &str) -> bool {
 
 /// How many tokens a model can read, if that is known.
 fn context_of(snap: &Snapshot, key: &VirtualKey, model: &str) -> Option<i64> {
-    let route = snap.resolve(&key.who, &key.access, model).ok()?;
+    let route = snap.resolve(key.org_id, &key.access, model).ok()?;
     // Any of a route's targets may answer.
     let sizes: Option<Vec<i64>> =
         route.tiers.iter().flatten().map(|t| t.provider.contexts.get(&t.model).copied()).collect();
@@ -114,17 +114,25 @@ fn context_of(snap: &Snapshot, key: &VirtualKey, model: &str) -> Option<i64> {
 
 /// How much a model can be told to think. All of a route's targets have to agree.
 fn thinking_of(snap: &Snapshot, key: &VirtualKey, model: &str) -> Option<Thinking> {
-    let route = snap.resolve(&key.who, &key.access, model).ok()?;
+    let route = snap.resolve(key.org_id, &key.access, model).ok()?;
     let mut all = route.tiers.iter().flatten().map(|t| t.provider.thinking.get(&t.model));
     let first = all.next()??;
     all.all(|t| t == Some(first)).then(|| first.clone())
 }
 
-async fn options(State(state): State<AppState>, m: Member) -> Result<Json<Value>> {
+#[derive(Deserialize)]
+struct Paying {
+    team: Option<Uuid>,
+}
+
+async fn options(State(state): State<AppState>, m: Member, Query(q): Query<Paying>) -> Result<Json<Value>> {
     check_member(&m)?;
+    // They may have left the team that was used last.
+    let teams = m.own_teams(&state).await?;
+    let team = teams.iter().map(|t| t.0).find(|t| Some(*t) == q.team).or(teams.first().map(|t| t.0));
     let snap = state.snapshot.load_full();
-    let key = Arc::new(key_for(&snap, &m));
-    let (routes, models) = snap.models_for(&key.who, &key.access);
+    let key = Arc::new(key_for(&snap, &m, team));
+    let (routes, models) = snap.models_for(key.org_id, &key.access);
     let context = |id: &str| context_of(&snap, &key, id);
     let thinking = |id: &str| thinking_of(&snap, &key, id);
     let mut all: Vec<Value> = routes
@@ -157,7 +165,9 @@ async fn options(State(state): State<AppState>, m: Member) -> Result<Json<Value>
             })
         })
         .collect();
-    Ok(Json(json!({ "models": all, "servers": servers, "logged": snap.org(m.org).log_content })))
+    let teams: Vec<Value> = teams.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
+    let logged = snap.org(m.org).log_content;
+    Ok(Json(json!({ "models": all, "servers": servers, "logged": logged, "teams": teams, "team": team })))
 }
 
 // ---- Saved chats ----
@@ -171,6 +181,8 @@ struct ChatView {
     servers: Vec<String>,
     allowed: Vec<String>,
     cost_nanos: Option<i64>,
+    /// Who pays.
+    team_id: Option<Uuid>,
     /// A reply is being written.
     busy: bool,
     updated_at: DateTime<Utc>,
@@ -180,7 +192,7 @@ struct ChatView {
 macro_rules! select_chats {
     ($rest:literal) => {
         concat!(
-            "select id, title, model, effort, servers, allowed, cost_nanos, coalesce(busy_until > now(), false) as busy, updated_at
+            "select id, title, model, effort, servers, allowed, cost_nanos, team_id, coalesce(busy_until > now(), false) as busy, updated_at
              from chats where user_id = $1 and org_id = $2 ",
             $rest
         )
@@ -317,6 +329,8 @@ struct Ask {
     #[serde(default)]
     compact: bool,
     model: String,
+    /// Which of their teams pays, for people in several.
+    team: Option<Uuid>,
     /// How much to think, if not as much as the model does by itself.
     effort: Option<String>,
     #[serde(default)]
@@ -387,11 +401,13 @@ async fn reply(State(state): State<AppState>, m: Member, Json(req): Json<Ask>) -
     if req.servers.len() > 1000 || req.allowed.len() > 1000 {
         return Err(ApiError::Invalid("That list is too long".into()));
     }
+    let team = m.paying_team(&state, req.team).await?;
     let (tx, rx) = mpsc::unbounded_channel();
     let stop = CancellationToken::new();
     let mut run = Run {
         state: state.clone(),
         member: m,
+        team,
         chat: None,
         model: req.model,
         effort: req.effort,
@@ -463,6 +479,8 @@ impl Drop for Busy {
 struct Run {
     state: AppState,
     member: Member,
+    /// Who pays.
+    team: Option<Uuid>,
     /// None for a temporary chat.
     chat: Option<Uuid>,
     model: String,
@@ -509,8 +527,8 @@ impl Run {
             let title = title_from(title.ok_or_else(|| ApiError::Invalid("Write a message first".into()))?);
             let id = Uuid::now_v7();
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "insert into chats (id, user_id, org_id, title, model, servers, allowed, effort, busy_until)
-                 values ($1, $2, $3, $4, $5, $6, $7, $8, now() + interval '{BUSY}')"
+                "insert into chats (id, user_id, org_id, title, model, servers, allowed, effort, team_id, busy_until)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + interval '{BUSY}')"
             )))
             .bind(id)
             .bind(user)
@@ -520,6 +538,7 @@ impl Run {
             .bind(&self.servers)
             .bind(&self.allowed)
             .bind(&self.effort)
+            .bind(self.team)
             .execute(&self.state.db)
             .await?;
             self.chat = Some(id);
@@ -528,7 +547,7 @@ impl Run {
             return Ok(id);
         };
         let taken = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update chats set busy_until = now() + interval '{BUSY}', updated_at = now(), model = $4, servers = $5, allowed = $6, effort = $7
+            "update chats set busy_until = now() + interval '{BUSY}', updated_at = now(), model = $4, servers = $5, allowed = $6, effort = $7, team_id = $8
              where user_id = $1 and org_id = $2 and id = $3 and (busy_until is null or busy_until <= now())"
         )))
         .bind(user)
@@ -538,6 +557,7 @@ impl Run {
         .bind(&self.servers)
         .bind(&self.allowed)
 .bind(&self.effort)
+.bind(self.team)
         .execute(&self.state.db)
         .await?;
         if taken.rows_affected() == 0 {
@@ -639,7 +659,7 @@ impl Run {
 
     async fn compact_by_hand(&mut self) -> Result<()> {
         let snap = self.state.snapshot.load_full();
-        let key = Arc::new(key_for(&snap, &self.member));
+        let key = Arc::new(key_for(&snap, &self.member, self.team));
         let visit = Visit::on_chat(self.state.clone(), snap.clone(), key.clone(), Some(self.servers.clone()));
         let offers = if self.servers.is_empty() { vec![] } else { offers(&visit) };
         let problem = match self.make_room(&snap, &key, &visit, &offers, true).await? {
@@ -718,7 +738,7 @@ impl Run {
         for round in 0..=MAX_ROUNDS {
             // Fresh each time, so a change of permissions counts straight away.
             let snap = self.state.snapshot.load_full();
-            let key = Arc::new(key_for(&snap, &self.member));
+            let key = Arc::new(key_for(&snap, &self.member, self.team));
             let visit = Visit::on_chat(self.state.clone(), snap.clone(), key.clone(), Some(self.servers.clone()));
             let offers = if self.servers.is_empty() { vec![] } else { offers(&visit) };
             if !self.settle(&visit, &offers, std::mem::take(&mut answers)).await? {
@@ -755,7 +775,7 @@ impl Run {
 
     /// Ollama only says how much a model can read while it runs.
     async fn learn_context(&self, snap: &Snapshot, key: &VirtualKey) {
-        let Ok(route) = snap.resolve(&key.who, &key.access, &self.model) else { return };
+        let Ok(route) = snap.resolve(key.org_id, &key.access, &self.model) else { return };
         let mut news = false;
         for t in route.tiers.iter().flatten().filter(|t| t.provider.kind == Kind::Ollama) {
             match learn_context(&self.state, &t.provider, &t.model).await {
@@ -1044,7 +1064,7 @@ fn caches(snap: &Snapshot, key: &VirtualKey, model: &str) -> bool {
         Kind::OpenRouter => model.starts_with("anthropic/"),
         _ => kind.is_claude(model),
     };
-    snap.resolve(&key.who, &key.access, model)
+    snap.resolve(key.org_id, &key.access, model)
         .is_ok_and(|r| r.tiers.iter().flatten().all(|t| claude(t.provider.kind, &t.model)))
 }
 

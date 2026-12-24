@@ -19,15 +19,24 @@ export type Limit = {
 	/** Billionths of a dollar for cost. */
 	amount: number;
 	strict: boolean;
+	/** Of a team: each person in it gets this much. `used` is then the most anyone used. */
+	per_person: boolean;
 	used: number;
 };
-/** What can be set on an org, team, person or key. Null models or tools means no restriction. */
-export type Access = { models: string[] | null; tools: string[] | null; limits: Limit[] };
-export type Org = Access & { id: string; name: string; people: number; teams: number; cost_nanos: number };
-export type Team = Access & { id: string; name: string; keys: number; members: { user_id: string; name: string; role: Role; sso: string | null }[] };
+/** Null models or tools means no restriction. */
+export type Access = { models: string[] | null; tools: string[] | null };
+export type Policy = Access & { id: string; name: string; is_default: boolean; teams: { id: string; name: string }[] };
+/** What there is to allow. Models are `provider/model`, and tools `server/tool`, which `about` describes. */
+export type Choices = { routes: string[]; providers: string[]; models: string[]; servers: string[]; tools: string[]; about: Record<string, string> };
+export type Org = { id: string; name: string; limits: Limit[]; people: number; teams: number; cost_nanos: number };
+/** Without a policy, a team has the default one. */
+export type Team = { id: string; name: string; policy_id: string | null; policy: string | null; limits: Limit[]; keys: number; members: { user_id: string; name: string; role: Role; sso: string | null }[] };
 export type Role = 'admin' | 'member';
-export type Person = Access & {
+export type Person = {
 	user_id: string;
+	limits: Limit[];
+	/** What they used of limits that their teams set for each person. */
+	shares: (Limit & { team: string })[];
 	email: string;
 	name: string;
 	disabled: boolean;
@@ -74,8 +83,8 @@ export type AuditEntry = { id: string; ts: string; actor: string; action: string
 export type Kind =
 	| 'openai' | 'anthropic' | 'gemini' | 'azure' | 'bedrock' | 'openrouter' | 'groq' | 'mistral'
 	| 'deepseek' | 'xai' | 'together' | 'fireworks' | 'deepinfra' | 'cerebras' | 'ollama' | 'custom';
-/** Who something is for. A place without a team is the whole organization. */
-export type UsedBy = { everyone: boolean; places: { org_id: string; team_id: string | null }[] };
+/** Which organizations have something. */
+export type UsedBy = { everyone: boolean; orgs: string[] };
 /** Something that is given out: `owner_id` is the organization that added it, null for a global admin. */
 type Shared = { used_by: UsedBy; owner_id: string | null; can_edit: boolean };
 export type Provider = Shared & {
@@ -184,8 +193,8 @@ export type ChatModel = { id: string; name: string; /** Null for a route. */ pro
 export type Thinking = { levels: string[]; default: string };
 export type ChatServer = { name: string; tools: number; personal: boolean; connected: boolean };
 /** `logged` is whether the org keeps prompts and responses in its logs. */
-export type ChatOptions = { models: ChatModel[]; servers: ChatServer[]; logged: boolean };
-export type ChatRef = { id: string; title: string; model: string; effort: string | null; servers: string[]; allowed: string[]; cost_nanos: number | null; busy: boolean; updated_at: string };
+export type ChatOptions = { models: ChatModel[]; servers: ChatServer[]; logged: boolean; /** Those they are in, and the one these options are for. */ teams: { id: string; name: string }[]; team: string | null };
+export type ChatRef = { id: string; title: string; model: string; effort: string | null; servers: string[]; allowed: string[]; cost_nanos: number | null; team_id: string | null; busy: boolean; updated_at: string };
 export type ToolCall = { id: string; name: string; arguments: string; title?: string; server?: string | null };
 /** `data` is the text itself, or a data URL. */
 export type ChatFile = { name: string; kind: 'image' | 'pdf' | 'text'; data: string };
@@ -244,6 +253,7 @@ export type Stats = {
 	tools: { name: string; calls: number; errors: number; p50_ms: number }[];
 };
 export type Key = Access & {
+	limits: Limit[];
 	id: string;
 	name: string;
 	key_hint: string;
@@ -261,6 +271,12 @@ export type Key = Access & {
 /** The name of a key, with its last characters if another one in the list is called the same. */
 export function keyLabel(k: { id: string; name: string; key_hint: string | null }, all: { id: string; name: string }[]) {
 	return k.key_hint && all.some((o) => o.name === k.name && o.id !== k.id) ? `${k.name} ${k.key_hint.slice(-5)}` : k.name;
+}
+
+/** A short description of what a list allows. */
+export function allowed(list: string[] | null, what: 'models' | 'tools') {
+	if (!list) return `All ${what}`;
+	return [...new Set(list.map((e) => e.split('/')[0]))].join(', ') || `No ${what}`;
 }
 
 type Fetch = typeof fetch;

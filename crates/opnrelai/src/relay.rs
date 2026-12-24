@@ -351,7 +351,7 @@ impl Call<'_> {
             let message = format!("No provider offers the model `{}`", self.ask.model);
             RelayError::new(StatusCode::NOT_FOUND, "model_not_found", message)
         };
-        let route = snap.resolve(&key.who, &key.access, &self.ask.model).map_err(|e| match e {
+        let route = snap.resolve(key.org_id, &key.access, &self.ask.model).map_err(|e| match e {
             NoRoute::Unknown => unknown(),
             NoRoute::NotAllowed => {
                 let message = format!("This key may not use the model `{}`", self.ask.model);
@@ -775,7 +775,7 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Ok(k) => k,
         Err(e) => return e.response(anthropic),
     };
-    let (routes, models) = snap.models_for(&key.who, &key.access);
+    let (routes, models) = snap.models_for(key.org_id, &key.access);
     let mut data: Vec<Value> = routes.into_iter().map(|r| describe(r.into(), "opnrelai")).collect();
     data.extend(models.into_iter().map(|(p, m)| describe(format!("{p}/{m}"), p)));
     if anthropic {
@@ -798,11 +798,11 @@ async fn model(
     let key = authenticate(&snap, &headers)?;
     let missing =
         || RelayError::new(StatusCode::NOT_FOUND, "model_not_found", format!("The model `{id}` does not exist"));
-    let (routes, _) = snap.models_for(&key.who, &key.access);
+    let (routes, _) = snap.models_for(key.org_id, &key.access);
     if routes.contains(&id.as_str()) {
         return Ok(Json(describe(id, "opnrelai")).into_response());
     }
-    let route = snap.resolve(&key.who, &key.access, &id).map_err(|_| missing())?;
+    let route = snap.resolve(key.org_id, &key.access, &id).map_err(|_| missing())?;
     let target = route.tiers.iter().flatten().next().ok_or_else(missing)?;
     if !target.provider.models.contains(&target.model) {
         return Err(missing());

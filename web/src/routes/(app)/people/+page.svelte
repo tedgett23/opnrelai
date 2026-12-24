@@ -60,7 +60,7 @@
 
 <div class="panel relative overflow-x-auto">
 	<table class="w-full">
-		<thead><tr><th>Person</th><th>Role</th><th>Teams</th><th>Models</th><th>Limits</th><th><span class="sr-only">Actions</span></th></tr></thead>
+		<thead><tr><th>Person</th><th>Role</th><th>Teams</th><th>Limits</th><th><span class="sr-only">Actions</span></th></tr></thead>
 		<tbody>
 			{#each data.people as p (p.user_id)}
 				<tr>
@@ -72,11 +72,10 @@
 						{#if p.sso}<span class="mt-1 block text-xs text-muted">From {p.sso}</span>{/if}
 					</td>
 					<td class="text-muted">{p.teams.join(', ') || 'None'}</td>
-					<td class="text-muted">{p.models ? `${p.models.length} allowed` : 'All'}</td>
-					<td><LimitUse limits={p.limits} /></td>
+					<td><LimitUse limits={[...p.limits, ...p.shares]} /></td>
 					<td class="text-right whitespace-nowrap">
 						{#if data.me.can('people') && p.pending}<button class="icon-btn" onclick={() => invite(p)} aria-label="New invitation link for {p.email}" title="New invitation link"><Link size={16} /></button>{/if}
-						{#if data.me.can('limits')}<button class="icon-btn" onclick={() => (editing = p)} aria-label="Edit limits of {p.email}" title="Edit models, tools and limits"><Pencil size={16} /></button>{/if}
+						{#if data.me.can('limits')}<button class="icon-btn" onclick={() => (editing = p)} aria-label="Edit limits of {p.email}" title="Edit limits"><Pencil size={16} /></button>{/if}
 						{#if data.me.can('people')}<button class="icon-btn" onclick={() => (removing = p)} aria-label="Remove {p.email}" title="Remove"><Trash2 size={16} /></button>{/if}
 					</td>
 				</tr>
@@ -84,7 +83,7 @@
 		</tbody>
 	</table>
 </div>
-<p class="hint mt-3">Members create their own keys and see their own usage. A person's models, tools and limits apply to their personal keys.{#if data.people.some((p) => p.sso)}{' '}Roles from single sign-on follow the person's groups. Changing one here makes it yours to manage, so signing in no longer changes it or takes it away.{/if}</p>
+<p class="hint mt-3">Members create their own keys and see their own usage. What they may use depends on the access policies of their teams. A person's limits apply to their personal keys and the chat.{#if data.people.some((p) => p.sso)}{' '}Roles from single sign-on follow the person's groups. Changing one here makes it yours to manage, so signing in no longer changes it or takes it away.{/if}</p>
 
 {#if adding}
 	<Modal title="Add person" onclose={() => (adding = false)}>
@@ -100,7 +99,7 @@
 {/if}
 {#if link}<InviteLink {...link} onclose={() => (link = null)} />{/if}
 {#if editing}
-	<AccessForm title="Access and limits for {editing.name || editing.email}" path="/members/{editing.user_id}" access={editing} above="Everything shared with them" onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
+	<AccessForm title="Limits for {editing.name || editing.email}" path="/members/{editing.user_id}" limits={editing.limits} onclose={() => (editing = null)} onsaved={() => { editing = null; invalidateAll(); }} />
 {/if}
 {#if removing}
 	<Confirm title="Remove {removing.email}?" text="They leave this organization and its teams, and their personal keys here are deleted. Their account and logs are kept.{removing.sso ? ` They come back when they sign in with ${removing.sso}, unless their groups change.` : ''}" action="Remove person" onclose={() => (removing = null)} onconfirm={() => removing && remove(removing)} />

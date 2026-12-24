@@ -12,6 +12,7 @@ pub mod logs;
 pub mod mcp;
 pub mod models;
 pub mod people;
+pub mod policies;
 pub mod pricing;
 pub mod providers;
 pub mod record;
