@@ -10,3 +10,6 @@ master.key
 
 .DS_Store
 __pycache__/
+
+# What browser tests leave behind when they fail
+/web/test-results/

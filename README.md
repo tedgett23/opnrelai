@@ -17,7 +17,7 @@ A self-hosted gateway with keys, costs, limits, logs and chat. Every feature is 
 </picture>
 
 > [!NOTE]
-> **Early development.** Things may still change between versions. Version 0.3.0 cannot use a database from an older version, so start it with an empty one.
+> **Early development.** Things may still change between versions. A database from before 0.3.1 cannot be used, so start with an empty one when you come from there.
 
 ## What it does
 
@@ -26,7 +26,8 @@ A self-hosted gateway with keys, costs, limits, logs and chat. Every feature is 
 | **Any provider** | OpenAI, Anthropic, Gemini, Azure, Bedrock, OpenRouter, Groq, Mistral, DeepSeek, xAI, Together AI, Fireworks AI, DeepInfra, Cerebras, Ollama, and anything else that speaks the OpenAI API |
 | **Any client** | OpenAI and Anthropic clients both work, whichever provider answers |
 | **Routes** | Your own model names, with traffic split by weight and fallbacks when a provider fails |
-| **Keys and limits** | Virtual keys, allowed models, and optional budgets and rate limits for organizations, teams, people and keys |
+| **Keys and access** | Virtual keys, and access policies for which models and tools each team may use |
+| **Budgets and limits** | Optional, for organizations, teams, people and keys |
 | **Costs and logs** | What each request cost, and full conversations if you choose to save them |
 | **MCP gateway** | All your MCP servers at one address, with access rules, OAuth and a code mode that saves tokens |
 | **Chat** | A simple chat page with your models, tools, pictures and files |
@@ -134,7 +135,8 @@ export ANTHROPIC_AUTH_TOKEN=sk-opn-...
 | [Logs and costs](docs/costs.md) | What is logged, and where prices come from |
 | [Chat](docs/chat.md) | Tools, attachments, history, long chats and thinking |
 | [MCP tools](docs/mcp.md) | Servers, signing in, access rules and code mode |
-| [People and sign-in](docs/people.md) | Roles, teams, organizations and single sign-on |
+| [Organizations, teams and people](docs/organizations.md) | How access, budgets and keys fit together, with an example |
+| [People and sign-in](docs/people.md) | The rules for roles, teams and access, and single sign-on |
 | [Running OpnRelAI](docs/running.md) | Settings, several nodes, going online, backups and upgrades |
 
 ## Development
@@ -146,6 +148,8 @@ podman run -d --name opnrelai-dev-pg --network=host -e POSTGRES_USER=opnrelai -e
   docker.io/library/postgres:19-alpine -c port=5442 -c listen_addresses=127.0.0.1
 (cd web && pnpm install && pnpm build)   # embedded into the binary
 cargo test                               # TEST_DATABASE_URL overrides the database above
+(cd web && pnpm exec playwright install chromium)   # once, for the browser tests
+cargo build && (cd web && pnpm test)                 # in a browser, with the UI from `pnpm build`
 DATABASE_URL=postgres://opnrelai:dev@127.0.0.1:5442/opnrelai cargo run
 (cd web && pnpm dev)                     # live-reloading UI, proxied to :8080
 scripts/ha-test.py target/release/opnrelai   # three nodes, with one node and Postgres killed under load

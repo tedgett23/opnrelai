@@ -23,7 +23,7 @@ OpenAI, Anthropic, Google Gemini, Azure, Amazon Bedrock, OpenRouter, Groq, Mistr
 
 ## Models, budgets and rate limits
 
-Everything is allowed until you set something. Organizations, teams, people and keys can each have a list of allowed models and any number of limits on cost, tokens or requests, per minute, hour, day, week or month (UTC). A request must pass at every level, so a lower level can only narrow what the one above allows.
+Everything is allowed until you set something. Access policies decide which models a team may use, and a key can narrow that further. Organizations, teams, people and keys can each have any number of limits on cost, tokens or requests, per minute, hour, day, week or month (UTC), and a request must fit within all of them. [Organizations, teams and people](organizations.md) has an example.
 
 - **Overspend:** nodes count in memory and share totals about once a second. Requests already running can finish, so spending may go slightly over.
 - **Strict limits** check Postgres before every request. Strict request limits are exact. Strict cost and token limits can still be passed by requests already running.

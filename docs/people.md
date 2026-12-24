@@ -4,8 +4,10 @@
 
 ## People, teams and organizations
 
+New to this? [Organizations, teams and people](organizations.md) shows how it fits together, with an example.
+
 - **People** are added by email from the People page. No email is sent: you get a one-time link to pass on. Members create their own keys and see their own usage.
-- **Team admins** manage their team's people and keys. **Organization admins** manage everything in their organization, and can add providers, routes and MCP servers for it. **Global admins** manage everything in every organization, along with accounts and single sign-on. Make someone one on the Accounts page, or with a sign-in rule. Custom roles give members some of an organization admin's permissions.
+- **Team admins** manage their team's people and keys, and see its usage and logs. They cannot read saved conversations, unless a role lets them. **Organization admins** manage everything in their organization, and can add providers, routes and MCP servers for it. **Global admins** manage everything in every organization, along with accounts and single sign-on. Make someone one on the Accounts page, or with a sign-in rule. Custom roles give members some of an organization admin's permissions.
 - **Organizations** keep people, keys, logs and costs apart. You start with one, and most installs need no more.
 - **Used by.** With more than one organization, every provider, route and MCP server is for all of them, or only for those you tick on its form.
   - A route does not open up its providers: targets on a provider an organization does not have are skipped. So one route can lead each organization to its own provider.
@@ -15,7 +17,7 @@
   - A team has one policy, and several teams can share one. A new team, also one made by single sign-on, has the default policy until you choose another.
   - Changes also count for keys that already exist.
 - **Keys** can be limited further with the same picker, but never go beyond the policy. People can change their own keys at any time. What you want to be sure of belongs in a policy, or in a limit on the team or person.
-- **Who pays.** The chat and personal keys of someone in a team use that team's budget and access policy, and are tracked under it. Whoever is in several teams chooses one for each key and chat under *Paid for by*, and can change it later. Without a team, the default policy and the organization's budget count. A personal key from before its owner was in any team is paid for by the oldest of their teams.
+- **Who pays.** The chat and personal keys of someone in a team use that team's budget and access policy, and are tracked under it. Whoever is in several teams chooses one for each key and chat under *Paid for by*, and can change it later. Without a team, the default policy and the organization's budget count. A personal key made before its owner was in a team is paid for by the first one they join.
 - **Budgets and rate limits** are set on organizations, teams, people and keys, and a request has to fit within all of them. A team's limit is shared, or for each person in it. The latter covers the personal keys and chats that the team pays for.
 - **Who may change what.** Organization admins can change what their organization added, as long as it is only for them. They see what a global admin gave them, but not its address or credentials, and cannot change it. Since they choose addresses that OpnRelAI then connects to, they can reach whatever the server it runs on can reach. Only make people organization admins if that is fine.
 - **Leaving** an organization or team deletes the personal keys someone had there. Keys that belong to the team or organization stay.

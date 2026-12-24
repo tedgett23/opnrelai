@@ -2,7 +2,8 @@ import { error, isHttpError } from '@sveltejs/kit';
 
 export type User = { id: string; email: string; name: string; is_admin: boolean };
 export type Perm = 'keys' | 'people' | 'limits' | 'logs' | 'content' | 'settings' | 'audit' | 'services';
-export type OrgRef = { id: string; name: string; member: boolean; permissions: Perm[] };
+/** `teams` are those the person belongs to, and whether they run them. */
+export type OrgRef = { id: string; name: string; member: boolean; permissions: Perm[]; teams: Record<string, boolean> };
 export type Status = {
 	setup_done: boolean;
 	user: User | null;
@@ -10,8 +11,6 @@ export type Status = {
 	/** What the sign-in page offers besides a password. */
 	sso?: { id: string; name: string }[];
 	orgs?: OrgRef[];
-	/** Teams the person belongs to, and whether they run them. */
-	teams?: Record<string, boolean>;
 };
 export type Limit = {
 	metric: 'cost' | 'tokens' | 'requests' | 'tool_calls';
@@ -30,7 +29,7 @@ export type Policy = Access & { id: string; name: string; is_default: boolean; t
 export type Choices = { routes: string[]; providers: string[]; models: string[]; servers: string[]; tools: string[]; about: Record<string, string> };
 export type Org = { id: string; name: string; limits: Limit[]; people: number; teams: number; cost_nanos: number };
 /** Without a policy, a team has the default one. */
-export type Team = { id: string; name: string; policy_id: string | null; policy: string | null; limits: Limit[]; keys: number; members: { user_id: string; name: string; role: Role; sso: string | null }[] };
+export type Team = { id: string; name: string; policy_id: string | null; policy: string | null; limits: Limit[]; keys: number; members: { user_id: string; name: string; role: Role; /** How many personal keys of theirs the team pays for. */ keys: number; sso: string | null }[] };
 export type Role = 'admin' | 'member';
 export type Person = {
 	user_id: string;
@@ -254,6 +253,8 @@ export type Stats = {
 };
 export type Key = Access & {
 	limits: Limit[];
+	/** Whose limits count for it too. */
+	limited_by: ('organization' | 'team' | 'person')[];
 	id: string;
 	name: string;
 	key_hint: string;
@@ -282,11 +283,16 @@ export function allowed(list: string[] | null, what: 'models' | 'tools') {
 type Fetch = typeof fetch;
 
 const ORG = 'opnrelai-org';
-/** The org being looked at. Null means the server's default, the person's first. */
-export const chosenOrg = () => localStorage.getItem(ORG);
+/**
+ * The org being looked at. Null means the server's default, the person's first. Each tab has its own, so
+ * switching in one does not change where another one saves. New tabs start with the last one used.
+ */
+export const chosenOrg = () => sessionStorage.getItem(ORG) ?? localStorage.getItem(ORG);
 export function chooseOrg(id: string | null) {
-	if (id) localStorage.setItem(ORG, id);
-	else localStorage.removeItem(ORG);
+	for (const store of [sessionStorage, localStorage]) {
+		if (id) store.setItem(ORG, id);
+		else store.removeItem(ORG);
+	}
 }
 
 async function send(path: string, method: string, body: unknown, fetcher: Fetch, signal?: AbortSignal): Promise<Response> {

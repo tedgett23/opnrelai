@@ -682,6 +682,11 @@ async fn each_person_in_a_team_has_their_share() {
     n.ok("PUT", &format!("/teams/{team}/members/{cat_id}"), json!({ "role": "member" })).await;
     assert_eq!(cat.ok("GET", "/keys", Value::Null).await[0]["team"], "Kids");
     assert_eq!((n.ask(early, "p/m").await, n.ask(early, "p/m").await), (200, 429));
+    let listed = cat.ok("GET", "/keys", Value::Null).await;
+    assert_eq!((&listed[0]["limits"], &listed[0]["limited_by"]), (&json!([]), &json!(["team"])));
+    // From then on it is like any other key of the team, and goes when they leave.
+    n.ok("DELETE", &format!("/teams/{team}/members/{cat_id}"), Value::Null).await;
+    assert_eq!((cat.ok("GET", "/keys", Value::Null).await, n.ask(early, "p/m").await), (json!([]), 401));
     let nobody = json!({ "limits": [limit(2, false, true)] });
     let org = n.ok("GET", "/orgs", Value::Null).await[0]["id"].as_str().unwrap().to_string();
     assert_eq!(n.api("PATCH", &format!("/orgs/{org}"), nobody).await.0, 400);
@@ -1317,5 +1322,60 @@ async fn prices_are_refreshed_and_ranked() {
     let q = "select count(*) from refreshes where due_at < now() + interval '4 hours'";
     assert_eq!(sqlx::query_scalar::<_, i64>(q).fetch_one(&pool).await.unwrap(), 2);
     pool.close().await;
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn running_a_team_counts_for_that_team_only() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let id = |v: Value| v["id"].as_str().unwrap().to_string();
+    n.named_provider("p", "custom", &thousand_tokens().await, &[]).await;
+    n.ok("PATCH", "/settings", json!({ "log_content": true })).await;
+    let second = id(n.ok("POST", "/orgs", json!({ "name": "Second" })).await);
+    let (ann, ann_id) = n.person("ann@example.com", "", json!({})).await;
+    let (bob, bob_id) = n.person("bob@example.com", "", json!({})).await;
+    let there = |path: &str| format!("{path}?org={second}");
+    n.ok("POST", &there("/members"), json!({ "email": "ann@example.com", "role": "member" })).await;
+    let team = id(n.ok("POST", "/teams", json!({ "name": "Here" })).await);
+    n.ok("PUT", &format!("/teams/{team}/members/{ann_id}"), json!({ "role": "admin" })).await;
+    n.ok("PUT", &format!("/teams/{team}/members/{bob_id}"), json!({ "role": "member" })).await;
+
+    // In the other org they are like anyone else.
+    assert_eq!(ann.api("GET", "/members", Value::Null).await.0, 200);
+    assert_eq!(ann.api("GET", &there("/members"), Value::Null).await.0, 403);
+    assert_eq!(ann.ok("GET", &there("/teams"), Value::Null).await, json!([]));
+    let status = ann.ok("GET", "/status", Value::Null).await;
+    assert_eq!((&status["orgs"][0]["teams"], &status["orgs"][1]["teams"]), (&json!({ &team: true }), &json!({})));
+
+    // They see what the team used, but not what its people said.
+    let key = bob.ok("POST", "/keys", json!({ "name": "bob", "personal": true })).await["secret"].clone();
+    assert_eq!(n.ask(key.as_str().unwrap(), "p/m").await, 200);
+    let log = timeout(Duration::from_secs(5), async {
+        loop {
+            let logs = ann.ok("GET", "/logs", Value::Null).await["logs"].clone();
+            if logs[0].is_object() {
+                return logs[0].clone();
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let log = log.await.unwrap();
+    let path = format!("/logs/{}", log["id"].as_str().unwrap());
+    let shown = ann.ok("GET", &path, Value::Null).await;
+    assert_eq!((&log["preview"], &shown["request"], &shown["hidden"]), (&Value::Null, &Value::Null, &json!(true)));
+    for who in [&n, &bob] {
+        assert!(who.ok("GET", &path, Value::Null).await["request"].is_string());
+    }
+
+    // The audit log tells custom roles apart.
+    let role = id(n.ok("POST", "/roles", json!({ "name": "Billing", "permissions": ["limits"] })).await);
+    n.ok("PATCH", &format!("/members/{bob_id}"), json!({ "role": "member", "role_id": role })).await;
+    n.ok("PATCH", &format!("/members/{bob_id}"), json!({ "role": "member" })).await;
+    let entries = n.ok("GET", "/audit?q=bob", Value::Null).await["entries"].clone();
+    let details: Vec<_> = entries.as_array().unwrap().iter().filter(|e| e["action"] == "person.update").collect();
+    assert_eq!(details[1]["details"], json!({ "role": "member", "custom_role": "Billing", "role_before": "member" }));
+    assert_eq!(details[0]["details"], json!({ "role": "member", "role_before": "Billing" }));
     db.drop().await;
 }

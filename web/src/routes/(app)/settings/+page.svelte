@@ -12,7 +12,7 @@
 			key: 'log_content',
 			title: 'Save prompts and responses',
 			text: 'Lets you read whole conversations in the logs.',
-			warning: 'Everything people send to models, and everything models answer, will be stored in your database. That can include personal data, passwords and trade secrets. Administrators can read all of it, team admins their team’s, and each person their own.'
+			warning: 'Everything people send to models, and everything models answer, will be stored in your database. That can include personal data, passwords and trade secrets. Administrators can read all of it, and each person their own. Team admins cannot read their team’s.'
 		},
 		{
 			key: 'log_headers',

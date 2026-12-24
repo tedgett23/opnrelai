@@ -122,7 +122,7 @@ pub async fn list_logs(State(state): State<AppState>, m: Member, Query(f): Query
     // Taken literally, not as a pattern.
     let q = f.q.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
     let mut logs: Vec<LogRow> = sqlx::query_as(
-        "select l.*, case when $15 or l.user_id = $10 or l.team_id = any($11) then b.preview end as preview
+        "select l.*, case when $15 or l.user_id = $10 then b.preview end as preview
          from (select * from request_logs
          where ts > now() - make_interval(hours => $1) and ($2::uuid is null or (ts, id) < ($3, $2))
            and ($4 = '' or requested_model ilike '%' || $4 || '%' or model ilike '%' || $4 || '%' or provider ilike '%' || $4 || '%')

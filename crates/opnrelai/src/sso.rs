@@ -1,6 +1,6 @@
 //! Signing in with an OpenID Connect provider, and the places in orgs and teams that come with it.
 use crate::{
-    access::{Actor, Admin, audit},
+    access::{Actor, Admin, audit, role_details},
     admin::{Result, check_url, saved},
     auth::{self, User, cookie},
     crypto,
@@ -911,7 +911,11 @@ async fn set_org(tx: &mut PgConnection, c: &Connection, user: &User, p: &OrgPlac
     .bind(c.id)
     .execute(&mut *tx)
     .await?;
-    audit(tx, user, Some(p.org_id), action, &user.email, json!({ "role": p.role, "sign_in": c.name })).await?;
+    let custom: Option<String> =
+        sqlx::query_scalar("select name from roles where id = $1").bind(p.role_id).fetch_optional(&mut *tx).await?;
+    let mut details = role_details(&p.role, custom.as_deref());
+    details["sign_in"] = c.name.as_str().into();
+    audit(tx, user, Some(p.org_id), action, &user.email, details).await?;
     Ok(())
 }
 

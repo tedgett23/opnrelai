@@ -695,7 +695,7 @@ async fn all_models(State(state): State<AppState>, m: Member, Query(q): Query<As
                 .bind(m.org)
                 .fetch_one(&state.db)
                 .await?;
-        let own = q.user == Some(me) && q.team.is_none_or(|t| m.actor.teams.contains_key(&t));
+        let own = q.user == Some(me) && q.team.is_none_or(|t| m.teams.contains_key(&t));
         if !known || !(own || may(m.perms_for(q.team))) {
             return Err(ApiError::NotFound);
         }

@@ -128,7 +128,7 @@ struct Paying {
 async fn options(State(state): State<AppState>, m: Member, Query(q): Query<Paying>) -> Result<Json<Value>> {
     check_member(&m)?;
     // They may have left the team that was used last.
-    let teams = m.own_teams(&state).await?;
+    let teams = m.own_teams(&state.db).await?;
     let team = teams.iter().map(|t| t.0).find(|t| Some(*t) == q.team).or(teams.first().map(|t| t.0));
     let snap = state.snapshot.load_full();
     let key = Arc::new(key_for(&snap, &m, team));
@@ -401,7 +401,7 @@ async fn reply(State(state): State<AppState>, m: Member, Json(req): Json<Ask>) -
     if req.servers.len() > 1000 || req.allowed.len() > 1000 {
         return Err(ApiError::Invalid("That list is too long".into()));
     }
-    let team = m.paying_team(&state, req.team).await?;
+    let team = m.paying_team(&state.db, req.team).await?;
     let (tx, rx) = mpsc::unbounded_channel();
     let stop = CancellationToken::new();
     let mut run = Run {

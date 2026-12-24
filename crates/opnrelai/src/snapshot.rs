@@ -257,7 +257,7 @@ struct Rules {
     limits: HashMap<Level, Vec<Arc<Limit>>>,
     /// By team, what each person in it may use for themselves.
     shares: HashMap<Uuid, Vec<Arc<Limit>>>,
-    /// The teams of people in an org, oldest first.
+    /// The teams of people in an org.
     teams: HashMap<(Uuid, Uuid), Vec<Uuid>>,
 }
 
@@ -286,27 +286,24 @@ impl Rules {
     }
 
     fn apply(&self, k: KeyRow) -> VirtualKey {
-        // One team pays. A personal key from before its owner was in any is paid for by their first, so
-        // nobody gets around a team's budget.
-        let team_id = k.team_id.or_else(|| self.teams.get(&(k.org_id, k.user_id?))?.first().copied());
-        let (mut access, mut tools) = self.allowed(k.org_id, team_id.as_slice());
+        let (mut access, mut tools) = self.allowed(k.org_id, k.team_id.as_slice());
         access.0.extend(k.models.map(Arc::new));
         tools.0.extend(k.tools.map(Arc::new));
         let levels = [
             Some((k.org_id, None)),
-            team_id.map(|t| (t, None)),
+            k.team_id.map(|t| (t, None)),
             k.user_id.map(|u| (k.org_id, Some(u))),
             Some((k.id, None)),
         ];
         let set = levels.iter().flatten().filter_map(|l| self.limits.get(l)).flatten().cloned();
         let shares = k.user_id.into_iter().flat_map(|u| {
-            team_id.iter().filter_map(|t| self.shares.get(t)).flatten().map(move |l| Arc::new(l.for_person(u)))
+            k.team_id.iter().filter_map(|t| self.shares.get(t)).flatten().map(move |l| Arc::new(l.for_person(u)))
         });
         let (tool_limits, limits): (Vec<_>, Vec<_>) = set.chain(shares).partition(|l| l.metric == Metric::ToolCalls);
         VirtualKey {
             id: k.id,
             org_id: k.org_id,
-            team_id,
+            team_id: k.team_id,
             user_id: k.user_id,
             name: k.name.into(),
             access,
@@ -747,7 +744,7 @@ mod tests {
             ("a/m".into(), "d/m".into())
         );
         rules.teams.insert((org, user), vec![a, plain]);
-        assert_eq!(may(&rules, None, Some(user), None), "a/m", "the first pays unless another is chosen");
+        assert_eq!(may(&rules, Some(a), Some(user), Some(&["d/*"])), "", "only the paying team counts");
         assert_eq!(may(&rules, Some(plain), Some(user), Some(&["d/*", "x/*"])), "d/m");
         let reached = |rules: &Rules| {
             let all = rules.allowed(org, &rules.teams[&(org, user)]).0;

@@ -1,6 +1,6 @@
 //! Orgs, teams, people, roles, invitations and the audit log.
 use crate::{
-    access::{Actor, Admin, Member, Perm, Perms, audit, perms_of},
+    access::{Actor, Admin, Member, Perm, Perms, audit, perms_of, role_details},
     admin::{Result, saved},
     auth, crypto,
     error::ApiError,
@@ -150,6 +150,7 @@ const TEAM_SELECT: &str = concat!(
     " as limits,
         (select coalesce(jsonb_agg(jsonb_build_object('user_id', u.id, 'name', coalesce(nullif(u.name, ''), u.email),
             'role', m.role,
+            'keys', (select count(*) from virtual_keys k where k.team_id = t.id and k.user_id = u.id),
             'sso', (select s.name from sso_connections s where s.id = m.sso_id)) order by lower(u.email)), '[]')
          from team_members m join users u on u.id = m.user_id where m.team_id = t.id) as members,
         (select count(*) from virtual_keys k where k.team_id = t.id) as keys
@@ -159,7 +160,7 @@ const TEAM_SELECT: &str = concat!(
 
 async fn select_teams(state: &AppState, m: &Member, id: Option<Uuid>) -> Result<Vec<TeamView>> {
     let all = [Perm::People, Perm::Limits, Perm::Keys, Perm::Logs].iter().any(|p| m.perms.has(*p));
-    let mine: Vec<Uuid> = m.actor.teams.keys().copied().collect();
+    let mine: Vec<Uuid> = m.teams.keys().copied().collect();
     Ok(sqlx::query_as(TEAM_SELECT).bind(m.org).bind(id).bind(all).bind(mine).fetch_all(&state.db).await?)
 }
 
@@ -395,11 +396,12 @@ pub async fn list_members(State(state): State<AppState>, m: Member) -> Result<Js
     Ok(Json(sqlx::query_as(MEMBER_SELECT).bind(m.org).bind(None::<Uuid>).fetch_all(&state.db).await?))
 }
 
-async fn role_perms(state: &AppState, role: &str, role_id: Option<Uuid>) -> Result<Perms> {
+/// What a role allows, and its name if it is a custom one.
+async fn role_perms(state: &AppState, role: &str, role_id: Option<Uuid>) -> Result<(Perms, Option<String>)> {
     check_role(role)?;
-    let extra: Option<Vec<String>> = match role_id {
+    let custom: Option<(String, Vec<String>)> = match role_id {
         Some(id) => Some(
-            sqlx::query_scalar("select permissions from roles where id = $1")
+            sqlx::query_as("select name, permissions from roles where id = $1")
                 .bind(id)
                 .fetch_optional(&state.db)
                 .await?
@@ -407,7 +409,8 @@ async fn role_perms(state: &AppState, role: &str, role_id: Option<Uuid>) -> Resu
         ),
         None => None,
     };
-    Ok(perms_of(role, extra.as_deref()))
+    let (name, extra) = custom.unzip();
+    Ok((perms_of(role, extra.as_deref()), name))
 }
 
 async fn invite(tx: &mut PgConnection, user: Uuid) -> Result<String> {
@@ -442,7 +445,8 @@ pub async fn add_member(
     Json(req): Json<NewMember>,
 ) -> Result<(StatusCode, Json<Value>)> {
     m.need(Perm::People)?;
-    m.need_all(role_perms(&state, &req.role, req.role_id).await?)?;
+    let (perms, custom) = role_perms(&state, &req.role, req.role_id).await?;
+    m.need_all(perms)?;
     let email = auth::check_email(&req.email)?;
     let mut tx = state.db.begin().await?;
     let known: Option<Uuid> = sqlx::query_scalar("select id from users where lower(email) = lower($1)")
@@ -471,7 +475,7 @@ pub async fn add_member(
         return Err(ApiError::Conflict("They already belong to this organization".into()));
     }
     let token = if known.is_none() { Some(invite(&mut tx, user).await?) } else { None };
-    audit(&mut tx, &m.actor.user, Some(m.org), "person.add", email, json!({ "role": req.role })).await?;
+    audit(&mut tx, &m.actor.user, Some(m.org), "person.add", email, role_details(&req.role, custom.as_deref())).await?;
     tx.commit().await?;
     saved(&state).await;
     Ok((StatusCode::CREATED, Json(json!({ "user_id": user, "invite": token }))))
@@ -500,8 +504,11 @@ pub async fn update_member(
     if let Some(role) = &req.role {
         m.need(Perm::People)?;
         m.need_all(member.perms())?;
-        m.need_all(role_perms(&state, role, req.role_id).await?)?;
-        details["role"] = role.as_str().into();
+        let (perms, custom) = role_perms(&state, role, req.role_id).await?;
+        m.need_all(perms)?;
+        let now = role_details(role, custom.as_deref());
+        details.as_object_mut().unwrap().extend(now.as_object().unwrap().clone());
+        details["role_before"] = member.role_name.as_deref().unwrap_or(&member.role).into();
     }
     let mut tx = state.db.begin().await?;
     sqlx::query(

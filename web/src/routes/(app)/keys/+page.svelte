@@ -21,7 +21,7 @@
 	let again = $state(false), viewing = $state<{ name: string; secret: string } | null>(null);
 
 	const mine = $derived(data.me.org?.member ?? false);
-	const inTeams = $derived(data.teams.filter((t) => data.status.teams && t.id in data.status.teams));
+	const inTeams = $derived(data.teams.filter((t) => data.me.org && t.id in data.me.org.teams));
 	/** Who a new key can belong to: `kind:team`. */
 	const owners = $derived<(readonly [string, string])[]>([
 		...(data.me.can('keys') ? [['shared:', 'The organization'] as const] : []),
@@ -31,6 +31,8 @@
 	const personal = $derived(owner.startsWith('personal'));
 	const team = $derived(personal ? payer : owner.split(':')[1] || null);
 	const expired = (k: Key) => k.expires_at !== null && new Date(k.expires_at) <= new Date();
+	/** Limits that also count for a key, though they are not its own. */
+	const above = (k: Key) => k.limited_by.map((l) => ({ organization: 'the organization', team: `team ${k.team}`, person: "its owner's limits" })[l]).join(', ').replace(/, ([^,]*)$/, ' and $1');
 	const canLimit = (k: Key) => k.user_id === data.status.user?.id || data.me.can('limits') || data.me.runsTeam(k.team_id);
 
 	function open() {
@@ -92,7 +94,10 @@
 						<td><span class="font-medium">{k.name}</span><span class="block font-mono text-xs text-muted">{k.key_hint}</span></td>
 						<td>{k.owner ?? (k.team ? `Team ${k.team}` : 'Organization')}{#if k.owner && k.team}<span class="block text-xs text-muted">Paid for by {k.team}</span>{/if}</td>
 						<td class="text-muted">{allowed(k.models, 'models')}<span class="block text-xs">{allowed(k.tools, 'tools')}</span></td>
-						<td><LimitUse limits={k.limits} /></td>
+						<td>
+							{#if k.limits.length || !k.limited_by.length}<LimitUse limits={k.limits} />{/if}
+							{#if k.limited_by.length}<span class="block max-w-56 text-xs text-muted">{k.limits.length ? 'Also limited' : 'Limited'} by {above(k)}</span>{/if}
+						</td>
 						<td class="whitespace-nowrap {expired(k) ? 'text-danger' : 'text-muted'}">{k.expires_at ? `${expired(k) ? 'Expired ' : ''}${day(k.expires_at)}` : 'Never'}</td>
 						<td><label class="flex items-center gap-2"><input type="checkbox" checked={k.enabled} onchange={(e) => { const enabled = e.currentTarget.checked; run(() => api(`/keys/${k.id}`, 'PATCH', { enabled })); }} />{k.enabled ? 'On' : 'Off'}</label></td>
 						<td class="text-right whitespace-nowrap">

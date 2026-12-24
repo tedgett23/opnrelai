@@ -162,14 +162,13 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result
         .map(|(id, name)| {
             let perms = if actor.user.is_admin { Some(Perms::all()) } else { actor.orgs.get(&id).copied() };
             let permissions = perms.unwrap_or_default().list();
-            json!({ "id": id, "name": name, "member": actor.orgs.contains_key(&id), "permissions": permissions })
+            json!({ "id": id, "name": name, "member": actor.orgs.contains_key(&id), "permissions": permissions, "teams": actor.teams_in(id) })
         })
         .collect();
     Ok(Json(json!({
         "setup_done": ready,
         "user": actor.user,
         "orgs": orgs,
-        "teams": actor.teams,
         "version": env!("CARGO_PKG_VERSION"),
     })))
 }

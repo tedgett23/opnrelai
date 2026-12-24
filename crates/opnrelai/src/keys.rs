@@ -163,23 +163,31 @@ pub struct KeyView {
     owner: Option<String>,
     models: Option<Vec<String>>,
     tools: Option<Vec<String>>,
+    /// Its own.
     limits: Value,
+    /// Who else has limits that count for it: `organization`, `team` or `person`.
+    limited_by: Vec<String>,
     /// Whether the caller can have the full key shown.
     viewable: bool,
 }
 
 const KEY_SELECT: &str = concat!(
-    "select k.id, k.name, k.key_hint, k.enabled, k.expires_at, k.created_at, t.id as team_id, t.name as team, k.user_id,
+    "select k.id, k.name, k.key_hint, k.enabled, k.expires_at, k.created_at, k.team_id, t.name as team, k.user_id,
         coalesce(nullif(u.name, ''), u.email) as owner, k.models, k.tools, ",
     limits_json!("l.key_id = k.id"),
     " as limits,
+        array_remove(array[
+            case when exists (select 1 from limits l where l.org_id = k.org_id
+                and num_nonnulls(l.team_id, l.user_id, l.key_id) = 0) then 'organization' end,
+            case when exists (select 1 from limits l where l.team_id = k.team_id
+                and (k.user_id is not null or not l.per_person)) then 'team' end,
+            case when exists (select 1 from limits l where l.org_id = k.org_id and l.user_id = k.user_id) then 'person' end
+        ], null) as limited_by,
         k.key_enc is not null and o.show_keys and (k.user_id is null or k.user_id = $4) as viewable
      from virtual_keys k join orgs o on o.id = k.org_id left join users u on u.id = k.user_id
-        -- as in the snapshot, a personal key without a team is paid for by its owner's first
-        left join teams t on t.id = coalesce(k.team_id, (select m.team_id from team_members m
-            where m.org_id = k.org_id and m.user_id = k.user_id order by m.team_id limit 1))
+        left join teams t on t.id = k.team_id
      where k.org_id = $1 and ($2::uuid is null or k.id = $2)
-       and ($3 or k.user_id = $4 or t.id = any($5))
+       and ($3 or k.user_id = $4 or k.team_id = any($5))
      order by k.created_at desc, k.id"
 );
 
@@ -235,11 +243,18 @@ pub async fn create(
     if req.expires_at.is_some_and(|t| t <= Utc::now()) {
         return Err(ApiError::Invalid("The expiry date must be in the future".into()));
     }
+    let mut tx = state.db.begin().await?;
     let team = if req.personal {
         if !m.actor.orgs.contains_key(&m.org) {
             return Err(ApiError::Invalid("Join this organization to have a personal key in it".into()));
         }
-        m.paying_team(&state, req.team_id).await?
+        // Joining a team waits for this, so it also finds the key made here.
+        sqlx::query("select 1 from org_members where org_id = $1 and user_id = $2 for update")
+            .bind(m.org)
+            .bind(m.actor.user.id)
+            .execute(&mut *tx)
+            .await?;
+        m.paying_team(&mut *tx, req.team_id).await?
     } else {
         m.need_for(Perm::Keys, req.team_id)?;
         req.team_id
@@ -247,7 +262,6 @@ pub async fn create(
     let secret = crypto::new_virtual_key();
     let hint = format!("{}…{}", crypto::VIRTUAL_KEY_PREFIX, &secret[secret.len() - 4..]);
     let id = Uuid::now_v7();
-    let mut tx = state.db.begin().await?;
     // The lock makes switching this off wait for us, so it also deletes the copy stored here.
     let keep: bool = sqlx::query_scalar("select show_keys from orgs where id = $1 for share")
         .bind(m.org)
@@ -332,7 +346,7 @@ pub async fn update(
         if !own {
             return Err(ApiError::Forbidden("Only its owner can choose which team pays for a personal key"));
         }
-        m.paying_team(&state, req.team_id).await?;
+        m.paying_team(&state.db, req.team_id).await?;
     }
     let name = req.name.as_deref().map(key_name).transpose()?;
     let mut details = json!({});

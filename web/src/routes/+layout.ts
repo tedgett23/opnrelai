@@ -16,7 +16,7 @@ export const load: LayoutLoad = async ({ fetch, url }) => {
 	const me = {
 		org,
 		isAdmin: status.user?.is_admin ?? false,
-		runsTeam: (id?: string | null) => (id ? status.teams?.[id] === true : Object.values(status.teams ?? {}).includes(true)),
+		runsTeam: (id?: string | null) => (id ? org?.teams[id] === true : Object.values(org?.teams ?? {}).includes(true)),
 		can: (p: Perm) => org?.permissions.includes(p) ?? false
 	};
 	if (!path.startsWith('/invite/')) {

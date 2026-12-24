@@ -280,6 +280,16 @@ create table virtual_keys (
 create index virtual_keys_team on virtual_keys (team_id);
 create index virtual_keys_user on virtual_keys (user_id);
 
+-- A personal key made before its owner was in a team is paid for by the first team they join. From then
+-- on it is like any other key that team pays for, and goes when they leave.
+create function pay_for_early_keys() returns trigger language plpgsql as $$
+begin
+    update virtual_keys set team_id = new.team_id
+        where org_id = new.org_id and user_id = new.user_id and team_id is null;
+    return null;
+end $$;
+create trigger pay_for_early_keys after insert on team_members for each row execute function pay_for_early_keys();
+
 -- Budgets and rate limits. One applies to a key, a person in an org, a team, or the whole org when
 -- none of those is set. A request must fit within every limit above it.
 create table limits (
