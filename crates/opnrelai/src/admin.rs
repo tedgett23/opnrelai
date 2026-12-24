@@ -740,7 +740,7 @@ struct Settings {
 }
 
 async fn get_settings(State(state): State<AppState>, m: Member) -> Result<Json<Settings>> {
-    let q = "select o.log_content, o.log_headers, o.show_keys, i.log_retention_days from orgs o, instance i where o.id = $1";
+    let q = "select log_content, log_headers, show_keys, log_retention_days from orgs where id = $1";
     Ok(Json(sqlx::query_as(q).bind(m.org).fetch_one(&state.db).await?))
 }
 
@@ -761,17 +761,16 @@ async fn update_settings(state: State<AppState>, m: Member, Json(req): Json<Edit
     if req.log_retention_days.is_some_and(|d| !(1..=3650).contains(&d)) {
         return Err(ApiError::Invalid("Logs can be kept for 1 to 3650 days".into()));
     }
-    if req.log_retention_days.is_some() && !m.actor.user.is_admin {
-        return Err(ApiError::Forbidden("Only global admins can change how long logs are kept"));
-    }
     let mut tx = state.db.begin().await?;
     let name: String = sqlx::query_scalar(
         "update orgs set log_content = coalesce($1, log_content), log_headers = coalesce($2, log_headers),
-         show_keys = coalesce($3, show_keys) where id = $4 returning name",
+         show_keys = coalesce($3, show_keys), log_retention_days = coalesce($4, log_retention_days)
+         where id = $5 returning name",
     )
     .bind(req.log_content)
     .bind(req.log_headers)
     .bind(req.show_keys)
+    .bind(req.log_retention_days)
     .bind(m.org)
     .fetch_one(&mut *tx)
     .await?;
@@ -781,10 +780,6 @@ async fn update_settings(state: State<AppState>, m: Member, Json(req): Json<Edit
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("update instance set log_retention_days = coalesce($1, log_retention_days)")
-        .bind(req.log_retention_days)
-        .execute(&mut *tx)
-        .await?;
     audit(&mut tx, &m.actor.user, Some(m.org), "settings.update", &name, json!(req)).await?;
     tx.commit().await?;
     saved(&state).await;

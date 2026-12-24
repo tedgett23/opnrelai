@@ -178,6 +178,9 @@ async fn clean_up(state: AppState) {
         if let Err(e) = logs::maintain(&state.db).await {
             tracing::warn!("could not prepare log storage or drop old logs: {e}");
         }
+        if let Err(e) = logs::trim(&state.db).await {
+            tracing::warn!("could not delete old logs: {e}");
+        }
         sleep(Duration::from_secs(3600)).await;
     }
 }

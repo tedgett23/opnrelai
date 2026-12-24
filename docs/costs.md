@@ -2,7 +2,7 @@
 
 [← Back to the README](../README.md)
 
-Every request is logged with its model, tokens, cost and timing, and kept for 30 days by default. Prompts, responses and header values are **not** saved unless you turn that on in the settings.
+Every request is logged with its model, tokens, cost and timing, and kept for 30 days by default. Each organization has its own settings for how long that is and what is saved. Prompts, responses and header values are **not** saved unless you turn that on in the settings.
 
 People see their own logs, team admins those of their team, and organization admins those of the whole organization. If content is saved, people can read their own and organization admins can read all of it. Team admins see that a request was made and what it cost, but not what was said. A custom role with *Read conversations* changes that.
 

@@ -17,7 +17,7 @@ A self-hosted gateway with keys, costs, limits, logs and chat. Every feature is 
 </picture>
 
 > [!NOTE]
-> **Early development.** Things may still change between versions. A database from before 0.3.1 cannot be used, so start with an empty one when you come from there.
+> **Early development.** Things may still change between versions. A database from before 0.3.2 cannot be used, so start with an empty one when you come from there.
 
 ## What it does
 

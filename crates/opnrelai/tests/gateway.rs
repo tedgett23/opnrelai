@@ -1052,7 +1052,12 @@ async fn orgs_are_kept_apart() {
     assert_eq!(ann.api("DELETE", &format!("/keys/{key}"), Value::Null).await.0, 404);
     let team = n.ok("POST", "/teams", json!({ "name": "First team" })).await["id"].clone();
     assert_eq!(ann.api("POST", "/keys", json!({ "name": "x", "team_id": team })).await.0, 400);
-    assert_eq!(ann.api("PATCH", "/settings", json!({ "log_retention_days": 1 })).await.0, 403);
+    // Settings are for one org, how long logs are kept included.
+    let change = json!({ "log_retention_days": 7, "log_content": true, "log_headers": true, "show_keys": false });
+    assert_eq!(ann.ok("PATCH", "/settings", change.clone()).await, change);
+    let unchanged = json!({ "log_retention_days": 30, "log_content": false, "log_headers": false, "show_keys": true });
+    assert_eq!(n.ok("GET", "/settings", Value::Null).await, unchanged);
+    assert_eq!(ann.api("PATCH", &format!("/settings?org={first}"), change).await.0, 403);
     assert_eq!(ann.api("PATCH", &format!("/orgs/{second}"), json!({ "limits": [] })).await.0, 403);
 
     n.ok("DELETE", &format!("/orgs/{second}"), Value::Null).await;
@@ -1377,5 +1382,55 @@ async fn running_a_team_counts_for_that_team_only() {
     let details: Vec<_> = entries.as_array().unwrap().iter().filter(|e| e["action"] == "person.update").collect();
     assert_eq!(details[1]["details"], json!({ "role": "member", "custom_role": "Billing", "role_before": "member" }));
     assert_eq!(details[0]["details"], json!({ "role": "member", "role_before": "Billing" }));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn each_org_keeps_logs_for_as_long_as_it_wants() {
+    let db = Db::new().await;
+    let mut n = db.node(KEY_A).await.unwrap();
+    n.setup().await;
+    let second = n.ok("POST", "/orgs", json!({ "name": "Second" })).await["id"].as_str().unwrap().to_string();
+    let first = n.ok("GET", "/orgs", Value::Null).await[0]["id"].as_str().unwrap().to_string();
+    n.ok("PATCH", "/settings", json!({ "log_retention_days": 40 })).await;
+    n.ok("PATCH", &format!("/settings?org={second}"), json!({ "log_retention_days": 3 })).await;
+    let pool = sqlx::PgPool::connect(&db.url).await.unwrap();
+    // Three orgs, one of them deleted since, each with a log and its content from 2, 5 and 35 days ago.
+    let gone = uuid::Uuid::now_v7().to_string();
+    for days in [2, 5, 35] {
+        for table in ["request_logs", "request_log_bodies"] {
+            let make = format!(
+                "do $$ declare d date := (now() at time zone 'utc')::date - {days}; begin
+                 execute format('create table %I partition of {table} for values from (%L) to (%L)',
+                 '{table}_' || to_char(d, 'YYYYMMDD'), d || ' 00:00+00', (d + 1) || ' 00:00+00'); end $$"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(make)).execute(&pool).await.unwrap();
+        }
+        for org in [&first, &second, &gone] {
+            let add =
+                "with l as (insert into request_logs (id, ts, org_id, key_id, key_name, api, requested_model, status,
+                streamed, latency_ms, attempts, has_content) values (gen_random_uuid(),
+                ((now() at time zone 'utc')::date - $1)::timestamp at time zone 'utc' + interval '1 hour', $2::uuid,
+                gen_random_uuid(), 'k', '/chat/completions', 'm', 200, false, 1, '[]', true) returning id, ts)
+                insert into request_log_bodies (id, ts, request) select id, ts, 'x' from l";
+            sqlx::query(add).bind(days).bind(org).execute(&pool).await.unwrap();
+        }
+    }
+    let left = async || {
+        opnrelai::logs::maintain(&pool).await.unwrap();
+        opnrelai::logs::trim(&pool).await.unwrap();
+        let mut counts = vec![];
+        for org in [&first, &second, &gone] {
+            let q = "select count(*), count(b.id) from request_logs l left join request_log_bodies b using (id, ts) where org_id = $1::uuid";
+            counts.push(sqlx::query_as::<_, (i64, i64)>(q).bind(org).fetch_one(&pool).await.unwrap());
+        }
+        let bodies: i64 = sqlx::query_scalar("select count(*) from request_log_bodies").fetch_one(&pool).await.unwrap();
+        assert_eq!(bodies, counts.iter().map(|c| c.1).sum::<i64>(), "no content is left without its log");
+        counts
+    };
+    assert_eq!(left().await, [(3, 3), (1, 1), (2, 2)]);
+    n.ok("PATCH", "/settings", json!({ "log_retention_days": 4 })).await;
+    assert_eq!(left().await, [(1, 1), (1, 1), (1, 1)], "days that nobody keeps are dropped whole");
+    pool.close().await;
     db.drop().await;
 }

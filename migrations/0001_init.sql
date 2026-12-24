@@ -3,7 +3,6 @@
 create table instance (
     id         boolean primary key default true check (id),
     key_check  bytea not null,
-    log_retention_days int not null default 30 check (log_retention_days between 1 and 3650),
     created_at timestamptz not null default now()
 );
 
@@ -19,6 +18,7 @@ create table orgs (
     name        text not null unique,
     log_content boolean not null default false,      -- keep prompts and responses
     log_headers boolean not null default false,      -- keep request header values, credentials masked
+    log_retention_days int not null default 30 check (log_retention_days between 1 and 3650),
     show_keys   boolean not null default true,       -- virtual keys can be viewed after they are made
     created_at  timestamptz not null default now()
 );
@@ -516,7 +516,8 @@ create table request_log_bodies (
     primary key (id, ts)
 ) partition by range (ts);
 
--- Creates partitions for the coming days and drops those past the retention period.
+-- Creates partitions for the coming days and drops those that no org keeps any more. Orgs that keep
+-- their logs for less than another have theirs deleted by the program.
 create function maintain_logs() returns void language plpgsql as $$
 declare
     today  date := (now() at time zone 'utc')::date;
@@ -526,7 +527,7 @@ declare
     d      date;
 begin
     perform pg_advisory_xact_lock(hashtext('opnrelai_maintain_logs'));
-    select today - log_retention_days into oldest from instance;
+    select today - max(log_retention_days) into oldest from orgs;
     foreach parent in array array['request_logs', 'request_log_bodies'] loop
         for d in select generate_series(today - 1, today + 3, interval '1 day')::date loop
             child := parent || '_' || to_char(d, 'YYYYMMDD');

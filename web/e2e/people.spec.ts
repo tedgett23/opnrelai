@@ -126,3 +126,20 @@ test('the audit log names custom roles', async ({ app }) => {
 	await app.admin.go('/audit');
 	await expect(page.getByRole('row', { name: /Changed access of bob/ })).toContainText('Billing');
 });
+
+test('settings are for one organization', async ({ app }) => {
+	const second = await app.admin.api('POST', '/orgs', { name: 'Second' });
+	const { page } = app.admin;
+	await app.admin.go('/settings');
+	await expect(page.getByText('These are only for Default.')).toBeVisible();
+	await page.getByLabel('Save prompts and responses').click();
+	await page.getByRole('button', { name: 'I understand, turn it on' }).click();
+	await expect(page.getByLabel('Save prompts and responses')).toBeChecked();
+	// Keeping logs for less time deletes some, so that is confirmed.
+	await page.getByLabel('Days to keep logs').fill('7');
+	await page.getByRole('button', { name: 'Save', exact: true }).click();
+	await page.getByRole('button', { name: 'Delete and save' }).click();
+	await expect(page.getByRole('dialog')).toHaveCount(0);
+	await expect.poll(async () => await app.admin.api('GET', '/settings')).toMatchObject({ log_content: true, log_retention_days: 7 });
+	expect(await app.admin.api('GET', `/settings?org=${second.id}`)).toMatchObject({ log_content: false, log_retention_days: 30 });
+});

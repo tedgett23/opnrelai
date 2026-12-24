@@ -390,6 +390,36 @@ pub async fn maintain(db: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("select maintain_logs()").execute(db).await.map(drop)
 }
 
+/// Deletes the old logs of orgs that keep them for less than another does. Whole days that nobody keeps
+/// are dropped by `maintain`, which is much faster. What a deleted org left behind stays 30 days.
+pub async fn trim(db: &PgPool) -> Result<(), sqlx::Error> {
+    // Jumps from org to org in the index, instead of reading every log.
+    let orgs: Vec<(Uuid, i32)> = sqlx::query_as(
+        "with recursive found as (
+            (select org_id from request_logs order by org_id limit 1)
+            union all
+            select (select l.org_id from request_logs l where l.org_id > f.org_id order by l.org_id limit 1)
+            from found f where f.org_id is not null)
+         select f.org_id, coalesce(o.log_retention_days, 30) from found f left join orgs o on o.id = f.org_id
+         where f.org_id is not null and coalesce(o.log_retention_days, 30) < (select max(log_retention_days) from orgs)",
+    )
+    .fetch_all(db)
+    .await?;
+    for (org, days) in orgs {
+        sqlx::query(
+            "with day as materialized (select ((now() at time zone 'utc')::date - $2)::timestamp at time zone 'utc' as first),
+             old as (delete from request_logs where org_id = $1 and ts < (select first from day) returning id, ts)
+             delete from request_log_bodies b using old
+             where b.id = old.id and b.ts = old.ts and b.ts < (select first from day)",
+        )
+        .bind(org)
+        .bind(days)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
